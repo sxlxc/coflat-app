@@ -241,10 +241,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     if let previous = groups[group], let window = document.editorController?.window { previous.addTabbedWindow(window, ordered: .above) }
                     groups[group] = document.editorController?.window
                     document.showWindows()
-                    document.editorController?.initialized = { [weak document] in
-                        document?.editorController?.notice(document?.fileURL == nil && file != nil
-                            ? "Recovered edits opened as a new document because the original file changed or moved. Save As to keep both versions."
-                            : "Recovered your latest saved draft.")
+                    if document.fileURL == nil && file != nil {
+                        document.editorController?.initialized = { [weak document] in
+                            document?.editorController?.notice("Recovered edits opened as a new document because the original file changed or moved. Save As to keep both versions.")
+                        }
                     }
                     try await RecoveryVault.shared.write(document.recoveryRecord())
                 } catch {

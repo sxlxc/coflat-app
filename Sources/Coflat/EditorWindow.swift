@@ -25,14 +25,12 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     private let resources: ResourceHandler
     private let sidebar = FolderSidebar()
     private let split = NSSplitViewController()
-    private let status = NSTextField(labelWithString: "Loading…")
     private var sidebarItem: NSSplitViewItem!
     private var appearanceObservation: NSKeyValueObservation?
     private var crashes = 0
     private var disposed = false
     private var laidOut = false
     private var bibliographyMessage: String?
-    private var currentLine = 1
     private var topInset: CGFloat = 0
     #if DEBUG
     private(set) var nativeChangeTimings: [Double] = []
@@ -54,7 +52,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         config.websiteDataStore = .nonPersistent()
         config.setURLSchemeHandler(resources, forURLScheme: "coflat")
         webView = WKWebView(frame: .zero, configuration: config)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 850),
+        let window = DocumentWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 850),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         super.init(window: window)
         window.delegate = self
@@ -123,15 +121,13 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
             self.topInset = inset
             self.updateTopInset()
         }
-        // Blend the live, scrolling document beneath the toolbar. No mirrored
-        // background extension is involved.
-        let background = NSVisualEffectView()
-        background.material = .titlebar
-        background.blendingMode = .withinWindow
-        // Keep the lighter material when unfocused; native toolbar controls
-        // still dim normally. Only fade the backdrop, never the controls.
-        background.state = .active
-        background.alphaValue = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.85
+        // Use AppKit's Liquid Glass over the actual scrolling document. AppKit
+        // owns its optical treatment, appearance, and accessibility adaptation.
+        let background = NSGlassEffectView()
+        background.style = .regular
+        background.cornerRadius = 0
+        background.contentView = NSView()
+        (window as? DocumentWindow)?.toolbarDragRegion = background
         background.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(background)
         NSLayoutConstraint.activate([
@@ -140,21 +136,14 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
             background.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             background.bottomAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor)
         ])
-        status.font = .systemFont(ofSize: 11)
-        status.textColor = .secondaryLabelColor
         if markdown != nil {
             webView.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(webView, positioned: .below, relativeTo: background)
-            status.translatesAutoresizingMaskIntoConstraints = false
-            container.addSubview(status)
             NSLayoutConstraint.activate([
                 webView.topAnchor.constraint(equalTo: container.topAnchor),
                 webView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
                 webView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                webView.bottomAnchor.constraint(equalTo: status.topAnchor, constant: -5),
-                status.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
-                status.bottomAnchor.constraint(equalTo: container.safeAreaLayoutGuide.bottomAnchor, constant: -6),
-                status.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -10)
+                webView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
             ])
         }
         // Transparent titlebars do not reliably draw AppKit's titlebar separator.
@@ -247,7 +236,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
                 markdown.position = body["position"] as? Int ?? markdown.position
                 canUndo = body["canUndo"] as? Bool ?? false
                 canRedo = body["canRedo"] as? Bool ?? false
-                updateStatus(line: body["line"] as? Int)
+                updateStatus()
             case "textResource", "imageResource":
                 guard let path = body["path"] as? String else { throw DocumentError.inaccessibleResource }
                 let file = try ResourceAccess.resolve(path, document: markdown.fileURL, root: markdown.resourceRoot)
@@ -265,8 +254,11 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
                 NSWorkspace.shared.open(url)
             case "bibliography":
                 if let info = body["status"] as? [String: Any] {
-                    bibliographyMessage = info["message"] as? String
-                    updateStatus()
+                    let message = info["message"] as? String
+                    if message != bibliographyMessage {
+                        bibliographyMessage = message
+                        if let message { notice(message) }
+                    }
                 }
             default: throw DocumentError.invalidChange
             }
@@ -285,7 +277,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
                 guard let self, let pending = invocations.removeValue(forKey: id) else { return }
                 deadlines.removeValue(forKey: id)
                 isReady = false; recovering = true
-                status.stringValue = "Editor not responding. Save As to keep your synchronized text."
+                window?.subtitle = "Editor not responding"
                 pending.resume(throwing: DocumentError.editorTimeout)
             }
             webView.callAsyncJavaScript(body, arguments: arguments, in: nil, in: .page) { [weak self] result in
@@ -337,13 +329,12 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         }
     }
 
-    func updateStatus(line: Int? = nil) {
+    func updateStatus() {
         guard let markdown else { return }
         if recovering && !isReady { return }
-        if let line { currentLine = line }
-        let state = markdown.isDocumentEdited ? "Edited" : "Saved"
-        status.stringValue = "\(markdown.fileURL == nil ? "Untitled" : state)  ·  UTF-8  ·  Line \(currentLine)"
-        if let bibliographyMessage { status.stringValue += "  ·  \(bibliographyMessage)" }
+        // NSDocument drives AppKit's native Edited indicator beneath the title.
+        // A custom "Edited" subtitle would duplicate that system indicator.
+        window?.subtitle = ""
         window?.representedURL = markdown.fileURL
         if let url = markdown.fileURL { sidebar.select(url) }
     }
@@ -380,7 +371,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         else { decisionHandler(.cancel) }
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        status.stringValue = "Editor failed to load: \(error.localizedDescription)"
+        markdown?.presentError(error)
     }
     func windowDidBecomeKey(_ notification: Notification) {
         updateStatus()

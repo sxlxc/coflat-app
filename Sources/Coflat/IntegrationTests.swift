@@ -1,6 +1,7 @@
 #if DEBUG
 import AppKit
 import WebKit
+import ScreenCaptureKit
 import DocumentCore
 
 @MainActor
@@ -38,6 +39,10 @@ enum IntegrationTests {
         window.contentView?.layoutSubtreeIfNeeded()
         let editorFrame = controller.webView.convert(controller.webView.bounds, to: nil)
         try require(editorFrame.width >= 900, "editor has at least 900 points of width beside the sidebar")
+        if let container = controller.webView.superview {
+            try require(abs(controller.webView.frame.minY - container.bounds.minY) < 1,
+                        "editor fills the window to the bottom without a status bar")
+        }
         let inset = editorFrame.maxY - window.contentLayoutRect.maxY
         try require(inset > 0, "live document extends under the toolbar")
         try await waitForScript(controller, "parseFloat(document.querySelector('#editor').style.getPropertyValue('--toolbar-inset')) >= \(inset - 1)")
@@ -48,10 +53,7 @@ enum IntegrationTests {
                 let labelFrame = label.convert(label.bounds, to: nil)
                 let buttonFrame = button.convert(button.bounds, to: nil)
                 try require(!labelFrame.intersects(buttonFrame), "native labels do not overlap traffic lights")
-                if label.stringValue.contains("UTF-8") {
-                    try require(labelFrame.maxY < editorFrame.minY,
-                                "status text stays below the editor")
-                }
+                try require(!label.stringValue.contains("UTF-8"), "no bottom status label remains")
             }
             for child in view.subviews { try checkLabels(child) }
         }
@@ -102,10 +104,22 @@ enum IntegrationTests {
     }
 
     @discardableResult
-    static func captureWindow(_ controller: EditorWindowController, name: String) throws -> NSBitmapImageRep? {
-        guard let frame = controller.window?.contentView?.superview,
-              let bitmap = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) else { return nil }
-        frame.cacheDisplay(in: frame.bounds, to: bitmap)
+    static func captureWindow(_ controller: EditorWindowController, name: String) async throws -> NSBitmapImageRep? {
+        guard let window = controller.window else { return nil }
+        // cacheDisplay omits compositor-rendered Liquid Glass. Capture only our
+        // own process's window; this API does not request screen-recording access.
+        let content = try await SCShareableContent.currentProcess
+        guard let captured = content.windows.first(where: { $0.windowID == CGWindowID(window.windowNumber) }) else {
+            throw Failure(message: "Test window is unavailable for compositor capture")
+        }
+        let configuration = SCStreamConfiguration()
+        configuration.width = Int(window.frame.width * window.backingScaleFactor)
+        configuration.height = Int(window.frame.height * window.backingScaleFactor)
+        configuration.ignoreShadowsSingleWindow = true
+        configuration.showsCursor = false
+        let image = try await SCScreenshotManager.captureImage(
+            contentFilter: SCContentFilter(desktopIndependentWindow: captured), configuration: configuration)
+        let bitmap = NSBitmapImageRep(cgImage: image)
         guard let png = bitmap.representation(using: .png, properties: [:]) else { return nil }
         let output = URL(fileURLWithPath: ProcessInfo.processInfo.environment["COFLAT_TEST_OUTPUT"] ?? "/private/tmp/coflat-app-tests")
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
@@ -114,21 +128,25 @@ enum IntegrationTests {
     }
 
     static func checkToolbar(_ controller: EditorWindowController) async throws {
-        guard let background = controller.webView.superview?.subviews.compactMap({ $0 as? NSVisualEffectView }).first else {
-            throw Failure(message: "Missing translucent toolbar background")
+        guard let container = controller.webView.superview,
+              let background = container.subviews.compactMap({ $0 as? NSGlassEffectView }).first else {
+            throw Failure(message: "Missing native Liquid Glass toolbar")
         }
-        // Render the active-window appearance even if another app takes focus
-        // during the test. AppKit makes inactive titlebars deliberately opaque.
-        let previousState = background.state
-        background.state = .active
-        defer { background.state = previousState }
+        try require(background.style == .regular && background.alphaValue == 1,
+                    "toolbar uses the native regular Liquid Glass material")
+        try checkToolbarDragRegions(controller)
+        let bodyPoint = NSPoint(x: container.bounds.midX, y: container.bounds.midY)
+        let bodyHit = container.hitTest(bodyPoint)
+        try require(bodyHit === controller.webView || bodyHit?.isDescendant(of: controller.webView) == true,
+                    "document body keeps its own mouse interactions")
+        try await checkWindowDrag()
         // Color the live document to make an opaque toolbar unmistakable in
         // the visual artifacts. No reflection or duplicate content is created.
         var samples: [NSColor] = []
         for color in ["red", "blue"] {
             try await controller.call("document.querySelector('.cm-content').style.backgroundColor = color", arguments: ["color": color])
             try await Task.sleep(for: .milliseconds(300))
-            if let bitmap = try captureWindow(controller, name: "toolbar-" + color),
+            if let bitmap = try await captureWindow(controller, name: "toolbar-" + color),
                let frame = controller.window?.contentView?.superview {
                 let editorFrame = controller.webView.convert(controller.webView.bounds, to: frame)
                 let scale = CGFloat(bitmap.pixelsWide) / frame.bounds.width
@@ -142,6 +160,210 @@ enum IntegrationTests {
             try require(samples.count == 2 && samples[0].redComponent > samples[1].redComponent + 0.05
                         && samples[1].blueComponent > samples[0].blueComponent + 0.05,
                         "rendered toolbar tint changes with actual document content underneath")
+        }
+    }
+
+    static func checkWindowDrag() async throws {
+        final class DragTestWindow: DocumentWindow {
+            var dragEvent: NSEvent?
+            override func performDrag(with event: NSEvent) { dragEvent = event }
+        }
+        let window = DragTestWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 300),
+                                   styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.title = "Drag event routing"
+        window.titlebarAppearsTransparent = true
+        window.toolbar = NSToolbar(identifier: "DragEventTest")
+        window.toolbarStyle = .unified
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 300))
+        window.contentView = content
+        window.makeKeyAndOrderFront(nil)
+        content.layoutSubtreeIfNeeded()
+        let band = NSView(frame: NSRect(x: 0, y: window.contentLayoutRect.maxY, width: content.bounds.width,
+                                       height: content.bounds.maxY - window.contentLayoutRect.maxY))
+        content.addSubview(band)
+        window.toolbarDragRegion = band
+        try require(band.bounds.height > 20, "event test covers the full native toolbar height")
+        for fraction in [0.15, 0.5, 0.85] {
+            for x in [150.0, 300.0, 550.0] {
+                let point = band.convert(NSPoint(x: x, y: band.bounds.height * fraction), to: nil)
+                let event = try toolbarMouseEvent(window, at: point)
+                window.dragEvent = nil
+                // Exercise NSApplication -> NSWindow -> performDrag, with the
+                // real toolbar in front. Never call the drag view directly.
+                NSApp.postEvent(event, atStart: false)
+                try await waitUntil { window.dragEvent != nil }
+                try require(window.dragEvent?.locationInWindow == point && window.dragEvent?.type == .leftMouseDown
+                            && window.dragEvent?.windowNumber == window.windowNumber,
+                            "queued toolbar click reaches native window dragging at \(point)")
+            }
+        }
+    }
+
+    static func toolbarMouseEvent(_ window: NSWindow, at point: NSPoint, clickCount: Int = 1) throws -> NSEvent {
+        guard let event = NSEvent.mouseEvent(with: .leftMouseDown, location: point,
+                                            modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                            windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+                                            clickCount: clickCount, pressure: 1) else {
+            throw Failure(message: "Could not create toolbar mouse event")
+        }
+        return event
+    }
+
+    static func checkEditedTitle(_ controller: EditorWindowController, edited: Bool) async throws {
+        guard let window = controller.window, let frame = window.contentView?.superview else {
+            throw Failure(message: "Missing native document title")
+        }
+        func labels(in view: NSView) -> [NSTextField] {
+            ((view as? NSTextField).map { [$0] } ?? []) + view.subviews.flatMap { labels(in: $0) }
+        }
+        try await waitUntil {
+            frame.layoutSubtreeIfNeeded()
+            let editedLabels = labels(in: frame).filter { !$0.isHiddenOrHasHiddenAncestor && $0.stringValue == "Edited" }
+            return controller.markdown?.isDocumentEdited == edited && editedLabels.count == (edited ? 1 : 0)
+        }
+        try require(window.subtitle.isEmpty, "native edit indicator has no duplicate custom subtitle")
+        if edited {
+            let fields = labels(in: frame)
+            guard let title = fields.first(where: {
+                      $0.stringValue == window.title && $0.convert($0.bounds, to: nil).minY >= window.contentLayoutRect.maxY
+                  }),
+                  let indicator = fields.first(where: { $0.stringValue == "Edited" }) else {
+                throw Failure(message: "Missing filename or Edited label")
+            }
+            try require(indicator.convert(indicator.bounds, to: nil).maxY <= title.convert(title.bounds, to: nil).minY + 1,
+                        "one native Edited label appears beneath the filename")
+        } else {
+            try require(true, "saved content has no Edited label")
+        }
+    }
+
+    static func documentActivityWatchdog() -> DispatchWorkItem {
+        // A main-thread timeout cannot detect a document semaphore deadlock.
+        let watchdog = DispatchWorkItem {
+            fputs("INTEGRATION FAILED: document activity blocked the event loop\n", stderr)
+            exit(1)
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 30, execute: watchdog)
+        return watchdog
+    }
+
+    static func checkNativeTyping(_ controller: EditorWindowController) async throws {
+        let watchdog = documentActivityWatchdog()
+        defer { watchdog.cancel() }
+        guard let window = controller.window, let document = controller.markdown else {
+            throw Failure(message: "Missing typing test document")
+        }
+        let original = document.mirror.buffer.text
+        let position = document.position
+        let index = String.Index(utf16Offset: position, in: original)
+        let expected = String(original[..<index]) + "abc" + String(original[index...])
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(controller.webView)
+        try await controller.call("window.coflat.command('focus')")
+        var autosaved = document.fileURL == nil
+        var autosaveError: Error?
+        for (keyCode, text) in [(UInt16(0), "a"), (UInt16(11), "b"), (UInt16(8), "c")] {
+            for type in [NSEvent.EventType.keyDown, .keyUp] {
+                guard let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [],
+                                                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                                 context: nil, characters: text, charactersIgnoringModifiers: text,
+                                                 isARepeat: false, keyCode: keyCode) else {
+                    throw Failure(message: "Could not create native key event")
+                }
+                NSApp.postEvent(event, atStart: false)
+            }
+            try await Task.sleep(for: .milliseconds(200))
+            if text == "a", document.fileURL != nil {
+                // Keep entering native key events while autosave synchronizes
+                // the preceding edit through WebKit and acquires file access.
+                document.autosave(withImplicitCancellability: false) { error in
+                    autosaveError = error
+                    autosaved = true
+                }
+            }
+        }
+        try await waitUntil { document.mirror.buffer.text == expected }
+        try await waitUntil { autosaved }
+        if let autosaveError { throw autosaveError }
+        try require(true, "native keyboard events edit and synchronize without freezing")
+        if document.fileURL != nil {
+            document.save(nil)
+            try await waitUntil { !document.hasUnautosavedChanges }
+            try require(true, "native Save action completes after keyboard input")
+        }
+        try await controller.call("window.coflat.command('undo')")
+        try await controller.flush()
+        try require(document.mirror.buffer.text == original, "native typing remains undoable")
+        if document.fileURL != nil {
+            document.save(nil)
+            try await waitUntil { !document.hasUnautosavedChanges }
+        }
+    }
+
+    static func checkSaveAndClose(app: AppDelegate, folder: URL) async throws {
+        let watchdog = documentActivityWatchdog()
+        defer { watchdog.cancel() }
+        for autosave in [false, true] {
+            let file = folder.appendingPathComponent(autosave ? "autosave-and-close.md" : "save-and-close.md")
+            try Data("Original\n".utf8).write(to: file)
+            guard let document = await app.load(file, workspace: folder, alongside: nil),
+                  let controller = document.editorController else { throw Failure(message: "Missing close test document") }
+            try await waitUntil { controller.isReady }
+            try await controller.call("window.coflat.insert('Edited ', 0)")
+            try await controller.flush()
+            if autosave {
+                document.autosave(withImplicitCancellability: false) { error in
+                    if let error { fputs("Autosave failed: \(error)\n", stderr); exit(1) }
+                }
+            } else {
+                document.save(nil)
+            }
+            controller.window?.performClose(nil)
+            try await waitUntil { document.editorController == nil }
+            try require(try String(contentsOf: file, encoding: .utf8) == "Edited Original\n",
+                        "closing during \(autosave ? "autosave" : "native Save") preserves edits without blocking the event loop")
+        }
+    }
+
+    static func checkToolbarDragRegions(_ controller: EditorWindowController) throws {
+        guard let window = controller.window as? DocumentWindow, let frame = window.contentView?.superview,
+              let container = controller.webView.superview,
+              let glass = container.subviews.compactMap({ $0 as? NSGlassEffectView }).first else {
+            throw Failure(message: "Missing toolbar drag region")
+        }
+        let bar = glass.convert(glass.bounds, to: frame)
+        // Hit-test from the window frame, not the content container: native
+        // toolbar/title views cover the glass and handle most real clicks.
+        for x in [bar.minX + 30, bar.midX, bar.maxX - 30] {
+            for fraction in [0.15, 0.5, 0.85] {
+                let point = NSPoint(x: x, y: bar.minY + bar.height * fraction)
+                guard let hit = frame.hitTest(point) else {
+                    throw Failure(message: "Missing toolbar hit target at \(point)")
+                }
+                let event = try toolbarMouseEvent(window, at: frame.convert(point, to: nil))
+                try require(window.shouldDragToolbar(with: event),
+                            "window intercepts toolbar dragging at \(point) before \(type(of: hit))")
+            }
+        }
+        let bodyPoint = controller.webView.convert(NSPoint(x: controller.webView.bounds.midX,
+                                                          y: controller.webView.bounds.midY), to: frame)
+        let bodyEvent = try toolbarMouseEvent(window, at: frame.convert(bodyPoint, to: nil))
+        try require(!window.shouldDragToolbar(with: bodyEvent),
+                    "toolbar dragging does not capture editor text selection")
+        let doubleClick = try toolbarMouseEvent(window, at: frame.convert(NSPoint(x: bar.midX, y: bar.midY), to: nil), clickCount: 2)
+        try require(!window.shouldDragToolbar(with: doubleClick), "double-click retains native titlebar behavior")
+        if let close = window.standardWindowButton(.closeButton) {
+            let point = close.convert(NSPoint(x: close.bounds.midX, y: close.bounds.midY), to: frame)
+            let event = try toolbarMouseEvent(window, at: frame.convert(point, to: nil))
+            try require(frame.hitTest(point) === close && !window.shouldDragToolbar(with: event),
+                        "traffic lights keep their native click behavior")
+        }
+        if bar.minX > 100 {
+            let menuPoint = frame.convert(NSPoint(x: bar.minX - 34, y: bar.midY), to: nil)
+            try require(!window.shouldDragToolbar(with: toolbarMouseEvent(window, at: menuPoint)),
+                        "sidebar menu receives clicks instead of starting a window drag")
         }
     }
 
@@ -161,7 +383,7 @@ enum IntegrationTests {
         controller.menuNeedsUpdate(menu)
         try require(menu.items.first?.title == "Show Sidebar" && item.isVisible,
                     "sidebar menu remains accessible after hiding the sidebar")
-        try captureWindow(controller, name: "sidebar-hidden")
+        try await captureWindow(controller, name: "sidebar-hidden")
         menu.performActionForItem(at: 0)
         try await Task.sleep(for: .milliseconds(350))
         controller.menuNeedsUpdate(menu)
@@ -177,6 +399,7 @@ enum IntegrationTests {
               let controller = document.editorController else { throw Failure(message: "Could not open text file") }
         try await waitUntil { controller.isReady }
         try await checkLayout(controller)
+        try await checkNativeTyping(controller)
         try require(document.fileType == "public.plain-text", "text files retain their native document type")
         try await waitForScript(controller, "document.querySelector('.text-editor') !== null && window.coflat.inspect().math === 0 && window.coflat.inspect().cstText == null")
         try require(true, "text editor shows Markdown and math as literal text")
@@ -253,7 +476,7 @@ enum IntegrationTests {
                 try require(workspace.window?.title == folder.lastPathComponent,
                             "blank workspace uses the folder name")
                 try require(app.openWorkspace(folder) === workspace, "reopening a blank folder reuses its window")
-                try captureWindow(workspace, name: "blank-workspace")
+                try await captureWindow(workspace, name: "blank-workspace")
             }
             guard let document = await app.load(file, workspace: folder, alongside: workspace?.window), let controller = document.editorController else {
                 throw Failure(message: "Could not open native document")
@@ -272,19 +495,26 @@ enum IntegrationTests {
             }
             try checkSidebar(folder)
             try await checkLayout(controller)
-            try captureWindow(controller, name: "native-toolbar")
+            try await checkNativeTyping(controller)
+            try await checkSaveAndClose(app: app, folder: folder)
+            controller.showWindow(nil)
+            try await captureWindow(controller, name: "native-toolbar")
             try await checkToolbar(controller)
             try await checkSidebarMenu(controller)
             let inspected = try await controller.call("return window.coflat.inspect()") as? [String: Any]
             try require(inspected?["source"] as? String == document.mirror.buffer.text, "bundled editor mounts the native document")
             try require(inspected?["cstText"] as? String == document.mirror.buffer.text, "CST text matches native mirror")
             try require((inspected?["math"] as? Int ?? 0) > 0, "math renders in system WebKit")
+            try await checkEditedTitle(controller, edited: false)
             try await controller.call("window.coflat.insert(text, 0)", arguments: ["text": "😀 中文\n\n"])
             try await controller.flush()
             try require(document.mirror.buffer.text.hasPrefix("😀 中文\n\n"), "Unicode edits cross the revision bridge")
+            try await checkEditedTitle(controller, edited: true)
+            try await captureWindow(controller, name: "edited-title")
             try await controller.call("window.coflat.command('undo')")
             try await controller.flush()
             try require(document.mirror.buffer.text == source.replacingOccurrences(of: "\r\n", with: "\n"), "undo restores native source")
+            try await checkEditedTitle(controller, edited: false)
             try await controller.call("window.coflat.command('redo')")
             try await controller.flush()
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -295,12 +525,20 @@ enum IntegrationTests {
             let saved = try String(contentsOf: file, encoding: .utf8)
             try require(saved.hasPrefix("😀 中文\r\n\r\n# A paper\r\n"), "native save preserves CRLF and latest text")
             try require(!document.isDocumentEdited, "successful save clears dirty state")
+            try await checkEditedTitle(controller, edited: false)
             let secondFile = folder.appendingPathComponent("second.md")
             try Data("Second document\n".utf8).write(to: secondFile)
             guard let second = await app.load(secondFile, workspace: folder, alongside: controller.window) else { throw Failure(message: "Could not open second tab") }
             try await waitUntil { second.editorController?.isReady == true }
             try require(controller.window?.tabGroup?.windows.count == 2, "files open in native document tabs")
-            if let secondController = second.editorController { try await checkLayout(secondController) }
+            if let secondController = second.editorController {
+                try await checkLayout(secondController)
+                if let window = secondController.window as? DocumentWindow, window.tabGroup?.isTabBarVisible == true {
+                    let point = NSPoint(x: window.contentLayoutRect.midX, y: window.contentLayoutRect.maxY + 8)
+                    try require(!window.shouldDragToolbar(with: toolbarMouseEvent(window, at: point)),
+                                "native document tabs retain their click and drag behavior")
+                }
+            }
             try await controller.call("window.coflat.command('undo')")
             try await controller.flush()
             try require(document.mirror.buffer.text.hasPrefix("# A paper"), "tab changes preserve undo history")
@@ -345,7 +583,7 @@ enum IntegrationTests {
             try require(try Data(contentsOf: copy) == document.mirror.buffer.data(), "overlapping saves serialize and persist the newest revision")
 
             let resourceFile = folder.appendingPathComponent("resources.md")
-            let resourceSource = "---\ntitle: 'Resources $\\R^2$'\nmath:\n  R: '\\mathbb{R}'\nbibliography: refs.bib\n---\n\n# Resources\n\nSee [@smith2024].\n\n![Tiny image](pixel.png)\n\nEnd.\n"
+            let resourceSource = "---\ntitle: 'Resources $\\R^2$'\nmath:\n  R: '\\mathbb{R}'\nbibliography: refs.bib\n---\n\n# Resources\n\nSee [@smith2024].\n\n![Tiny image](pixel.png)\n\n[Back to heading](#resources)\n\nEnd.\n"
             try Data(resourceSource.utf8).write(to: resourceFile)
             try Data("@article{smith2024, author={Smith, Jane}, title={A Test Paper}, year={2024}, journal={Testing}}".utf8).write(to: folder.appendingPathComponent("refs.bib"))
             let pixel = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1, pixelsHigh: 1, bitsPerSample: 8,
@@ -361,6 +599,19 @@ enum IntegrationTests {
             try require(true, "bundled citation processor loads local BibTeX")
             try await waitForScript(resourceController, "window.coflat.inspect().images.some(image => image.complete && image.width === 1)")
             try require(true, "local image loads through the custom resource scheme")
+            try await waitForScript(resourceController, "document.querySelector('a[href=\"#resources\"]') !== null")
+            let navigation = try await resourceController.call("""
+                const link = document.querySelector('a[href="#resources"]');
+                const down = new MouseEvent('mousedown', {bubbles: true, cancelable: true, altKey: true});
+                link.dispatchEvent(down);
+                link.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, altKey: true}));
+                const snapshot = await window.coflat.snapshot();
+                return down.defaultPrevented && snapshot.position === snapshot.source.indexOf('# Resources')
+                    && snapshot.source === window.coflat.inspect().cstText;
+                """) as? Bool
+            try require(navigation == true, "Option-click jumps to a heading without editing source in WebKit")
+            try await waitForScript(resourceController, "!Array.from(document.querySelectorAll('[title]')).some(element => element.title.startsWith('Edit '))")
+            try require(true, "rendered blocks have no Edit hover tooltips")
             try await resourceController.call("window.coflat.command('find')")
             try await waitForScript(resourceController, "document.querySelector('.cm-search') !== null")
             try require(true, "Find and Replace opens the CodeMirror search panel")
@@ -393,7 +644,7 @@ enum IntegrationTests {
                 """)
             try await waitForScript(largeController, "Array.from(document.querySelectorAll('.cm-line')).some(line => { const r = line.getBoundingClientRect(); return r.top >= 0 && r.top < parseFloat(document.querySelector('#editor').style.getPropertyValue('--toolbar-inset')); })")
             try require(true, "scrolling moves actual document lines beneath the translucent toolbar")
-            try captureWindow(largeController, name: "toolbar-scrolled")
+            try await captureWindow(largeController, name: "toolbar-scrolled")
             try await largeController.call("document.querySelector('.cm-scroller').scrollTop = 0")
             for (name, position) in [("near_start", 35), ("near_end", (largeSource as NSString).range(of: "TARGET").location)] {
                 let measurements = try await largeController.call("return await window.coflat.measure(position)", arguments: ["position": position], timeout: 60)
@@ -451,6 +702,12 @@ enum IntegrationTests {
             blank = nil
             try await waitUntil { releasedWorkspace == nil }
             try require(true, "closing blank workspaces releases their controllers")
+
+            let untitled = app.makeDocument()
+            try await waitUntil { untitled.editorController?.isReady == true }
+            try await checkNativeTyping(untitled.editorController!)
+            try require(!untitled.isDocumentEdited, "typing and undo restore a clean untitled document")
+            untitled.close()
 
             for _ in 0..<5 {
                 var transient: MarkdownDocument? = app.makeDocument()

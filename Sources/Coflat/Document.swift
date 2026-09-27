@@ -9,6 +9,11 @@ struct StoredDocument: Sendable {
     var savingData: Data?
 }
 
+private struct SaveSnapshot {
+    let text: String
+    let data: Data
+}
+
 @MainActor
 final class MarkdownDocument: NSDocument {
     nonisolated let storage = Mutex(StoredDocument())
@@ -19,6 +24,7 @@ final class MarkdownDocument: NSDocument {
     private var recoveryTimer: Timer?
     private var saving = false
     private var saveWaiters: [CheckedContinuation<Void, Never>] = []
+    private var preparedAutosave: SaveSnapshot?
     private var closed = false
     private var fileWatchers: [DispatchSourceFileSystemObject] = []
     private var externalRefresh: Task<Void, Never>?
@@ -27,6 +33,14 @@ final class MarkdownDocument: NSDocument {
     // Private checkpoints protect untitled documents; closing still asks where to save.
     override class var autosavesDrafts: Bool { false }
     override var hasUndoManager: Bool { get { false } set {} }
+    override func performActivity(withSynchronousWaiting waitSynchronously: Bool,
+                                  using block: @escaping (@escaping () -> Void) -> Void) {
+        // Saving must await WebKit replies and MainActor tasks. AppKit's
+        // synchronous activity wait would block those replies when another
+        // action (such as close or Save) arrives during an autosave. Keep the
+        // activities serialized, but let the main run loop finish the save.
+        super.performActivity(withSynchronousWaiting: false, using: block)
+    }
     override var fileURL: URL? {
         didSet { Task { @MainActor [weak self] in self?.watchFile() } }
     }
@@ -108,28 +122,19 @@ final class MarkdownDocument: NSDocument {
     /// Every save path, including AppKit autosave, waits for the WebKit revision barrier.
     override func save(to url: URL, ofType typeName: String, for saveOperation: NSDocument.SaveOperationType,
                        completionHandler: @escaping (Error?) -> Void) {
+        if let snapshot = preparedAutosave,
+           [.autosaveInPlaceOperation, .autosaveElsewhereOperation, .autosaveAsOperation].contains(saveOperation) {
+            // super.autosave owns file access here. Do not suspend before
+            // super.save starts the write and can unblock that access itself.
+            preparedAutosave = nil
+            write(snapshot, to: url, ofType: typeName, for: saveOperation, completionHandler: completionHandler)
+            return
+        }
         Task { @MainActor in
-            if saving { await withCheckedContinuation { saveWaiters.append($0) } }
-            saving = true
+            await beginSave()
             do {
-                if let controller = editorController, controller.isReady { try await controller.flush() }
-                else if editorController?.recovering != true { throw DocumentError.notReady }
-                try await checkExternalChangesBeforeSaving(to: url, operation: saveOperation)
-                if let controller = editorController, controller.isReady { try await controller.flush() }
-                let buffer = storage.withLock { $0.mirror.buffer }
-                let savingText = buffer.text
-                let savingData = await Task.detached(priority: .userInitiated) { buffer.data() }.value
-                storage.withLock { $0.savingData = savingData }
-                // NSDocument performs its normal safe-write/conflict checks. No direct overwrite path.
-                super.save(to: url, ofType: typeName, for: saveOperation) { error in
-                    self.storage.withLock { $0.savingData = nil }
-                    if error == nil, saveOperation != .saveToOperation {
-                        self.storage.withLock { $0.saved = savingData; $0.savedText = savingText }
-                        let clean = self.storage.withLock { sameSource($0.mirror.buffer.text, savingText) }
-                        if !clean { self.updateChangeCount(.changeDone) }
-                        self.editorController?.updateStatus()
-                        self.checkpoint()
-                    }
+                let snapshot = try await prepareSave(to: url, operation: saveOperation)
+                write(snapshot, to: url, ofType: typeName, for: saveOperation) { error in
                     completionHandler(error)
                     self.finishSave()
                 }
@@ -141,14 +146,69 @@ final class MarkdownDocument: NSDocument {
         }
     }
 
+    override func autosave(withImplicitCancellability implicitlyCancellable: Bool,
+                           completionHandler: @escaping (Error?) -> Void) {
+        Task { @MainActor in
+            await beginSave()
+            do {
+                // NSDocument acquires file access before calling save(to:...).
+                // Flush WebKit first, otherwise the next edit's change-count
+                // update can wait on a lock whose owner is waiting for WebKit.
+                preparedAutosave = try await prepareSave(to: fileURL,
+                    operation: fileURL == nil ? .autosaveElsewhereOperation : .autosaveInPlaceOperation)
+                super.autosave(withImplicitCancellability: implicitlyCancellable) { error in
+                    self.preparedAutosave = nil
+                    completionHandler(error)
+                    self.finishSave()
+                }
+            } catch {
+                preparedAutosave = nil
+                checkpoint()
+                completionHandler(error)
+                finishSave()
+            }
+        }
+    }
+
+    private func beginSave() async {
+        if saving { await withCheckedContinuation { saveWaiters.append($0) } }
+        saving = true
+    }
+
+    private func prepareSave(to url: URL?, operation: NSDocument.SaveOperationType) async throws -> SaveSnapshot {
+        if let controller = editorController, controller.isReady { try await controller.flush() }
+        else if editorController?.recovering != true { throw DocumentError.notReady }
+        if let url { try await checkExternalChangesBeforeSaving(to: url, operation: operation) }
+        if let controller = editorController, controller.isReady { try await controller.flush() }
+        let buffer = storage.withLock { $0.mirror.buffer }
+        let data = await Task.detached(priority: .userInitiated) { buffer.data() }.value
+        return SaveSnapshot(text: buffer.text, data: data)
+    }
+
+    private func write(_ snapshot: SaveSnapshot, to url: URL, ofType typeName: String,
+                       for operation: NSDocument.SaveOperationType, completionHandler: @escaping (Error?) -> Void) {
+        storage.withLock { $0.savingData = snapshot.data }
+        // Retain NSDocument's safe-write/conflict checks and asynchronous disk IO.
+        super.save(to: url, ofType: typeName, for: operation) { error in
+            self.storage.withLock { $0.savingData = nil }
+            if error == nil, operation != .saveToOperation {
+                self.storage.withLock { $0.saved = snapshot.data; $0.savedText = snapshot.text }
+                let clean = self.storage.withLock { sameSource($0.mirror.buffer.text, snapshot.text) }
+                if !clean { self.updateChangeCount(.changeDone) }
+                self.editorController?.updateStatus()
+                self.checkpoint()
+            }
+            completionHandler(error)
+        }
+    }
+
     private func finishSave() {
         if saveWaiters.isEmpty { saving = false }
         else { saveWaiters.removeFirst().resume() }
     }
 
     override func canClose(withDelegate delegate: Any, shouldClose shouldCloseSelector: Selector?, contextInfo: UnsafeMutableRawPointer?) {
-        // Failed opens have no editor to flush. Keep AppKit's serialized close
-        // activity synchronous so it cannot wait on our deferred callback.
+        // Failed opens have no editor to flush.
         guard editorController != nil else {
             super.canClose(withDelegate: delegate, shouldClose: shouldCloseSelector, contextInfo: contextInfo)
             return

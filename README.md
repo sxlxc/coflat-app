@@ -31,13 +31,13 @@ The frontend resolves `@chaoxu/coflat` to the sibling's **public `dist` entrypoi
 
 YAML titles render inline math using the document's math macros. Image previews reveal their Markdown source when selected, so paths and alternative text remain editable.
 
-The native toolbar has a translucent background and a thin bottom separator. The document scrolls underneath it without mirrored content; initial text and cursor scrolling account for the toolbar and tab bar. The sidebar heading leaves room for the traffic lights.
+The native toolbar uses AppKit Liquid Glass (`NSGlassEffectView`) and a thin bottom separator. Unsaved changes show “Edited” beneath the filename; saving or undoing back to saved content clears it. The editor extends to the bottom of the window without a status bar. Dragging an empty area of the top bar moves the window, including above the sidebar. The document scrolls underneath it without mirrored content; initial text and cursor scrolling account for the toolbar and tab bar. The sidebar heading leaves room for the traffic lights.
 
 The sidebar lists all entries and loads subfolders on demand, including hidden and generated folders. Files ending in `.md` and `.markdown` use the Markdown editor. Other UTF-8 text files, including `.txt`, `.bib`, configuration files, and files without an extension, use a basic monospace editor with line numbers, undo/redo, and Find and Replace. Text files share the same save, autosave, and recovery support. Binary files remain visible but cannot be edited. Symlinks are listed but directories linked through them are not traversed. Use Finder for file management. Reopen a document to refresh externally edited bibliography/image resources.
 
 ## Persistence and recovery
 
-The editor/CST publishes the authoritative Markdown text. A private bridge delivers ordered, revisioned UTF-16 changes to a native persistence mirror. Full snapshots are used for initialization and explicit resynchronization, rather than being sent on every keystroke. Saves wait for pending acknowledgements; overlapping saves are serialized. Native file writes use NSDocument's safe-write path with immutable snapshots.
+The editor/CST publishes the authoritative Markdown text. A private bridge delivers ordered, revisioned UTF-16 changes to a native persistence mirror. Full snapshots are used for initialization and explicit resynchronization, rather than being sent on every keystroke. Saves wait for pending acknowledgements; overlapping saves are serialized. Document activities queue without blocking the main event loop, so editor replies can finish even when another save or close is requested. Native file writes use NSDocument's safe-write path with immutable snapshots.
 
 The native codec retains the UTF-8 BOM and existing LF, CRLF, or CR separators, including mixed endings. New line breaks use the document's most common separator. Invalid UTF-8 is rejected. The editor and bridge use normalized LF coordinates.
 
@@ -57,7 +57,7 @@ python3 scripts/measure-launch.py # Ten fresh-process launch and memory samples
 
 Native tests use Swift Testing and SwiftPM's default build system without an Xcode project. Test-only entrypoints are excluded from release builds.
 
-Integration fixtures exercise blank folder workspaces, native toolbar/tab layout, actual bundle loading, CST/source agreement, Unicode, undo/redo, CRLF saving, tabs, renderer recovery, external edits/conflicts, Save As, local bibliography/images, search, a roughly 700 KB paper, and release of closed window controllers. They write screenshots under `build/test-results` and report measured typing/bridge times. Recovery storage and preferences are isolated from the production app, and AppKit window restoration is disabled for tests.
+Integration fixtures exercise blank folder workspaces, native toolbar/tab layout, titlebar drag handling, actual bundle loading, CST/source agreement, Unicode, undo/redo, CRLF saving, tabs, renderer recovery, external edits/conflicts, Save As, local bibliography/images, search, a roughly 700 KB paper, and release of closed window controllers. They write compositor screenshots of the app's own windows under `build/test-results`, verify Liquid Glass responds to underlying content, and report measured typing/bridge times. Recovery storage and preferences are isolated from the production app, and AppKit window restoration is disabled for tests.
 
 See [PERFORMANCE.md](PERFORMANCE.md) for measured results and unmet performance targets. Enable Safari inspection in a debug build with `COFLAT_INSPECTOR=1`; it is disabled by default and unavailable in release builds.
 

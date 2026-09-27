@@ -230,6 +230,7 @@ window.coflat = {
 };
 
 document.addEventListener("click", (event) => {
+  if (event.defaultPrevented) return;
   const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null;
   if (anchor instanceof HTMLAnchorElement && bridge && /^https?:|^mailto:/i.test(anchor.getAttribute("href") ?? "")) {
     event.preventDefault();
