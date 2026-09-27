@@ -21,14 +21,19 @@ The frontend resolves `@chaoxu/coflat` to the sibling's **public `dist` entrypoi
 
 ## Use
 
-- **Command-N:** new document. **Command-O:** open Markdown files. **Shift-Command-O:** open a project folder.
-- Select a Markdown file in the native sidebar to open or focus its document tab. Each tab retains its editor, selection, and undo history. The Window menu supports moving a tab into its own window.
+- **Command-N:** new Markdown document. **Command-O:** open Markdown or UTF-8 text files. **Shift-Command-O:** open a project folder.
+- Opening a folder shows a blank workspace until you select a file or create a document. It does not create an untitled draft.
+- Select a text file in the native sidebar to open or focus its document tab. Each tab retains its editor, selection, and undo history. The Window menu supports moving a tab into its own window.
 - Named documents autosave. **Command-S** explicitly saves; **Shift-Command-S** saves under another name. Closing an untitled document asks where to save it.
 - **Command-Z / Shift-Command-Z:** undo/redo. **Command-F:** find and replace. **Command-G / Shift-Command-G:** next/previous match.
-- **Control-Command-S:** toggle the folder sidebar. Appearance follows the system.
+- The menu button beside the traffic lights contains **Show/Hide Sidebar** and **Open Folder…**. **Control-Command-S** also toggles the sidebar. Appearance follows the system.
 - Images, bibliography files, and CSL files resolve relative to the Markdown file, within its open project folder. Standalone documents use their containing directory. Parent-directory references work inside the selected project. Remote resources are not loaded; external web links open in your default browser.
 
-The sidebar lists `.md` and `.markdown` files and loads directories on demand. Hidden directories, symlinks, and common generated folders are omitted. Use Finder for file management. Reopen a document to refresh externally edited bibliography/image resources.
+YAML titles render inline math using the document's math macros. Image previews reveal their Markdown source when selected, so paths and alternative text remain editable.
+
+The native toolbar has a translucent background and a thin bottom separator. The document scrolls underneath it without mirrored content; initial text and cursor scrolling account for the toolbar and tab bar. The sidebar heading leaves room for the traffic lights.
+
+The sidebar lists all entries and loads subfolders on demand, including hidden and generated folders. Files ending in `.md` and `.markdown` use the Markdown editor. Other UTF-8 text files, including `.txt`, `.bib`, configuration files, and files without an extension, use a basic monospace editor with line numbers, undo/redo, and Find and Replace. Text files share the same save, autosave, and recovery support. Binary files remain visible but cannot be edited. Symlinks are listed but directories linked through them are not traversed. Use Finder for file management. Reopen a document to refresh externally edited bibliography/image resources.
 
 ## Persistence and recovery
 
@@ -50,9 +55,9 @@ bun run test:integration   # Launches an isolated native test app and real WKWeb
 python3 scripts/measure-launch.py # Ten fresh-process launch and memory samples
 ```
 
-The native test wrapper supplies Swift Testing framework/plugin paths missing from the macOS 27 command-line tools' SwiftPM defaults. The app uses SwiftPM's native build backend, which works without an Xcode project. Test-only entrypoints are excluded from release builds.
+Native tests use Swift Testing and SwiftPM's default build system without an Xcode project. Test-only entrypoints are excluded from release builds.
 
-Integration fixtures exercise actual bundle loading, CST/source agreement, Unicode, undo/redo, CRLF saving, tabs, renderer recovery, external edits/conflicts, Save As, local bibliography/images, search, a roughly 700 KB paper, and release of closed document controllers. They write screenshots under `build/test-results` and report measured typing/bridge times. Recovery storage and preferences are isolated from the production app.
+Integration fixtures exercise blank folder workspaces, native toolbar/tab layout, actual bundle loading, CST/source agreement, Unicode, undo/redo, CRLF saving, tabs, renderer recovery, external edits/conflicts, Save As, local bibliography/images, search, a roughly 700 KB paper, and release of closed window controllers. They write screenshots under `build/test-results` and report measured typing/bridge times. Recovery storage and preferences are isolated from the production app, and AppKit window restoration is disabled for tests.
 
 See [PERFORMANCE.md](PERFORMANCE.md) for measured results and unmet performance targets. Enable Safari inspection in a debug build with `COFLAT_INSPECTOR=1`; it is disabled by default and unavailable in release builds.
 

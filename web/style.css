@@ -6,4 +6,12 @@ body { background: var(--cf-bg); color: var(--cf-fg); }
 :root { --cf-code-font: "SF Mono", Menlo, monospace; }
 #notice { position: fixed; z-index: 100; inset: 10px 16px auto; border: 1px solid var(--cf-border); border-radius: 8px; padding: 9px 12px; background: var(--cf-subtle); color: var(--cf-fg); font: 12px -apple-system, sans-serif; }
 .cm-search { font: 13px -apple-system, sans-serif; }
+#editor .cm-panels-top { margin-top: var(--toolbar-inset, 0px); }
 button, input { font: inherit; }
+.text-editor { background: var(--cf-bg); color: var(--cf-fg); }
+.text-editor .cm-scroller { font: 13px/1.5 var(--cf-code-font); }
+.text-editor .cm-content { padding: 12px 0; caret-color: var(--cf-fg); }
+.text-editor .cm-line { padding: 0 12px; }
+.text-editor .cm-gutters { background: var(--cf-bg); color: var(--cf-muted); border-right: 1px solid var(--cf-border); }
+.text-editor .cm-cursor { border-left-color: var(--cf-fg); }
+.text-editor.cm-focused .cm-selectionBackground, .text-editor .cm-selectionBackground { background: var(--cf-selection); }

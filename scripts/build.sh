@@ -7,10 +7,10 @@ if [[ ! -d node_modules ]]; then bun install --frozen-lockfile; fi
 (cd ../coflat && if [[ ! -d node_modules ]]; then bun install --frozen-lockfile; fi && bun run build)
 bun run typecheck
 bun run build:web
-swift build --build-system native -c release
+swift build -c release
 APP="$ROOT/build/Coflat.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-BIN_DIR="$(swift build --build-system native -c release --show-bin-path)"
+BIN_DIR="$(swift build -c release --show-bin-path)"
 cp "$BIN_DIR/Coflat" "$APP/Contents/MacOS/Coflat"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 rm -rf "$APP/Contents/Resources/Web"
@@ -21,5 +21,9 @@ iconutil -c icns "$ROOT/.build/Coflat.iconset" -o "$APP/Contents/Resources/Cofla
 bun scripts/licenses.ts "$APP/Contents/Resources/Third-Party-Notices.txt"
 codesign --force --sign - --timestamp=none "$APP"
 codesign --verify --strict "$APP"
+# Replacing files inside an existing bundle does not update its modification date.
+# Notify Launch Services so Finder and the Dock notice rebuilt icons and metadata.
+touch "$APP"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"
 du -sh "$APP"
 printf 'Built %s\n' "$APP"

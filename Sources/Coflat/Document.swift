@@ -57,6 +57,11 @@ final class MarkdownDocument: NSDocument {
         watchFile()
     }
 
+    override func prepareSavePanel(_ savePanel: NSSavePanel) -> Bool {
+        if fileType == "public.plain-text" { savePanel.allowsOtherFileTypes = true }
+        return true
+    }
+
     func acceptChanges(session: String, base: Int, revision: Int, changes: [TextEdit]) throws {
         try storage.withLock { try $0.mirror.apply(session: session, base: base, revision: revision, changes: changes) }
         sourceChanged()
@@ -97,7 +102,7 @@ final class MarkdownDocument: NSDocument {
     func recoveryRecord() -> RecoveryRecord {
         let snapshot = storage.withLock { $0 }
         return RecoveryRecord(id: recoveryID, file: fileURL?.path, workspace: workspace?.path,
-                              source: snapshot.mirror.buffer.data(), baseline: snapshot.saved, position: position)
+                              source: snapshot.mirror.buffer.data(), baseline: snapshot.saved, position: position, fileType: fileType)
     }
 
     /// Every save path, including AppKit autosave, waits for the WebKit revision barrier.
@@ -142,6 +147,12 @@ final class MarkdownDocument: NSDocument {
     }
 
     override func canClose(withDelegate delegate: Any, shouldClose shouldCloseSelector: Selector?, contextInfo: UnsafeMutableRawPointer?) {
+        // Failed opens have no editor to flush. Keep AppKit's serialized close
+        // activity synchronous so it cannot wait on our deferred callback.
+        guard editorController != nil else {
+            super.canClose(withDelegate: delegate, shouldClose: shouldCloseSelector, contextInfo: contextInfo)
+            return
+        }
         Task { @MainActor in
             do {
                 if let controller = editorController, controller.isReady { try await controller.flush() }
@@ -252,6 +263,7 @@ struct RecoveryRecord: Codable, Sendable {
     let source: Data
     let baseline: Data
     let position: Int
+    var fileType: String? = nil
 }
 
 actor RecoveryVault {

@@ -4,7 +4,7 @@ private final class FileNode: NSObject {
     let url: URL
     let directory: Bool
     var children: [FileNode]?
-    init(_ url: URL, directory: Bool) { self.url = url; self.directory = directory }
+    init(_ url: URL, directory: Bool) { self.url = url.standardizedFileURL; self.directory = directory }
 }
 
 @MainActor
@@ -35,9 +35,11 @@ final class FolderSidebar: NSViewController, NSOutlineViewDataSource, NSOutlineV
         scroll.documentView = outline
         heading.font = .systemFont(ofSize: 11, weight: .semibold)
         heading.textColor = .secondaryLabelColor
+        heading.lineBreakMode = .byTruncatingMiddle
+        heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         for child in [heading, scroll] { child.translatesAutoresizingMaskIntoConstraints = false; container.addSubview(child) }
         NSLayoutConstraint.activate([
-            heading.topAnchor.constraint(equalTo: container.topAnchor, constant: 15),
+            heading.topAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor, constant: 15),
             heading.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
             heading.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -12),
             scroll.topAnchor.constraint(equalTo: heading.bottomAnchor, constant: 8),
@@ -51,7 +53,7 @@ final class FolderSidebar: NSViewController, NSOutlineViewDataSource, NSOutlineV
     func setFolder(_ url: URL?) {
         loadViewIfNeeded()
         dispose()
-        root = url.map { FileNode($0, directory: true) }
+        root = url.map { FileNode($0.standardizedFileURL.resolvingSymlinksInPath(), directory: true) }
         heading.stringValue = url?.lastPathComponent.uppercased() ?? "OPEN A FOLDER"
         heading.toolTip = url?.path
         outline.reloadData()
@@ -61,13 +63,13 @@ final class FolderSidebar: NSViewController, NSOutlineViewDataSource, NSOutlineV
         if let cached = node.children { return cached }
         do {
             let urls = try FileManager.default.contentsOfDirectory(at: node.url,
-                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles, .skipsPackageDescendants])
-            let nodes = try urls.compactMap { url -> FileNode? in
-                let attributes = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                if attributes.isSymbolicLink == true { return nil }
-                let directory = attributes.isDirectory == true
-                if directory && ["node_modules", "target", "build", "dist"].contains(url.lastPathComponent) { return nil }
-                return directory || ["md", "markdown"].contains(url.pathExtension.lowercased()) ? FileNode(url, directory: directory) : nil
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles])
+            let nodes = urls.map { url -> FileNode in
+                // A broken link or unreadable entry must not hide its siblings.
+                let attributes = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                // Show links, but do not traverse them into cycles or outside the folder.
+                let directory = attributes?.isDirectory == true && attributes?.isSymbolicLink != true
+                return FileNode(url, directory: directory)
             }.sorted {
                 if $0.directory != $1.directory { return $0.directory }
                 return $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending
@@ -121,6 +123,7 @@ final class FolderSidebar: NSViewController, NSOutlineViewDataSource, NSOutlineV
     }
 
     func select(_ url: URL) {
+        let url = url.standardizedFileURL.resolvingSymlinksInPath()
         if let selected = outline.item(atRow: outline.selectedRow) as? FileNode, selected.url == url { return }
         let wasSelecting = selecting
         selecting = true

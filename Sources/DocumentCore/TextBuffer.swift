@@ -1,11 +1,12 @@
 import Foundation
 
 public enum DocumentError: LocalizedError, Sendable {
-    case invalidEncoding, invalidChange, staleRevision, inaccessibleResource, notReady, editorTimeout
+    case invalidEncoding, binaryFile, invalidChange, staleRevision, inaccessibleResource, notReady, editorTimeout
 
     public var errorDescription: String? {
         switch self {
         case .invalidEncoding: "This file is not valid UTF-8. Convert it to UTF-8 before opening it in Coflat."
+        case .binaryFile: "This file contains binary data and cannot be opened as text."
         case .invalidChange: "The editor sent an invalid text change. Save again to synchronize the complete document."
         case .staleRevision: "The editor and document revisions differ. Save again to synchronize them."
         case .inaccessibleResource: "This resource is outside the open folder, or its URL is unsupported. Open its enclosing project folder to grant access."
@@ -46,6 +47,7 @@ public struct TextBuffer: Sendable, Equatable {
         bom = bytes.starts(with: [0xef, 0xbb, 0xbf])
         if bom { bytes.removeFirst(3) }
         guard let source = String(validating: bytes, as: UTF8.self) else { throw DocumentError.invalidEncoding }
+        guard !source.utf8.contains(0) else { throw DocumentError.binaryFile }
         var output = ""
         var separators: [String] = []
         var offsets: [Int] = []

@@ -2,10 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 bun run build:web
-swift build --build-system native
+swift build
 APP="$PWD/build/CoflatTests.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-BIN_DIR="$(swift build --build-system native --show-bin-path)"
+BIN_DIR="$(swift build --show-bin-path)"
 cp "$BIN_DIR/Coflat" "$APP/Contents/MacOS/Coflat"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier prof.chaoxu.coflat.tests' "$APP/Contents/Info.plist"

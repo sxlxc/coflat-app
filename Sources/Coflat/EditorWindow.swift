@@ -3,8 +3,24 @@ import WebKit
 import DocumentCore
 
 @MainActor
-final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWithReply, WKNavigationDelegate, NSWindowDelegate, NSToolbarDelegate {
+private final class EditorContentView: NSView {
+    var topInsetChanged: ((CGFloat) -> Void)?
+    private var previousInset: CGFloat = -1
+
+    override func layout() {
+        super.layout()
+        let inset = safeAreaInsets.top
+        if inset != previousInset {
+            previousInset = inset
+            topInsetChanged?(inset)
+        }
+    }
+}
+
+@MainActor
+final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWithReply, WKNavigationDelegate, NSWindowDelegate, NSToolbarDelegate, NSMenuDelegate {
     weak var markdown: MarkdownDocument?
+    private(set) var workspace: URL?
     let webView: WKWebView
     private let resources: ResourceHandler
     private let sidebar = FolderSidebar()
@@ -17,6 +33,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     private var laidOut = false
     private var bibliographyMessage: String?
     private var currentLine = 1
+    private var topInset: CGFloat = 0
     #if DEBUG
     private(set) var nativeChangeTimings: [Double] = []
     #endif
@@ -28,31 +45,43 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     private(set) var canRedo = false
     var initialized: (() -> Void)?
 
-    init(document: MarkdownDocument) {
+    init(document: MarkdownDocument? = nil, workspace: URL? = nil) {
         markdown = document
+        self.workspace = document?.workspace ?? workspace
         let root = Bundle.main.resourceURL!.appendingPathComponent("Web", isDirectory: true)
         resources = ResourceHandler(root: root)
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.setURLSchemeHandler(resources, forURLScheme: "coflat")
         webView = WKWebView(frame: .zero, configuration: config)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 800),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 850),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         super.init(window: window)
         window.delegate = self
         window.minSize = NSSize(width: 650, height: 400)
-        window.title = document.displayName
+        window.title = document?.displayName ?? workspace?.lastPathComponent ?? "Coflat"
         window.titlebarAppearsTransparent = true
-        window.tabbingIdentifier = document.workspace?.path ?? "Coflat.Documents"
+        window.titlebarSeparatorStyle = .none
+        window.backgroundColor = .textBackgroundColor
+        window.tabbingIdentifier = self.workspace?.path ?? "Coflat.Documents"
         window.tabbingMode = .preferred
-        if !window.setFrameUsingName("Coflat.DocumentWindow") { window.center() }
-        window.setFrameAutosaveName("Coflat.DocumentWindow")
         setupContent()
         let toolbar = NSToolbar(identifier: "Coflat.Toolbar")
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
         window.toolbar = toolbar
         window.toolbarStyle = .unified
+        // Apply sizing after installing the view controller, which can resize
+        // the window to its minimum. Use a fresh autosave key for the new default.
+        let frameName = "Coflat.DocumentWindow.v2"
+        if !window.setFrameUsingName(frameName) {
+            let available = (window.screen ?? NSScreen.main)?.visibleFrame.size ?? NSSize(width: 1200, height: 850)
+            window.setContentSize(NSSize(width: min(1200, available.width), height: min(850, available.height)))
+            window.center()
+        }
+        window.setFrameAutosaveName(frameName)
+        // Folder windows have no document, editor, or recovery draft until a file is opened.
+        guard document != nil else { return }
         webView.navigationDelegate = self
         webView.configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "coflat")
         webView.underPageBackgroundColor = .textBackgroundColor
@@ -71,7 +100,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         super.showWindow(sender)
         if !laidOut {
             window?.contentView?.layoutSubtreeIfNeeded()
-            split.splitView.setPosition(220, ofDividerAt: 0)
+            split.splitView.setPosition(240, ofDividerAt: 0)
             laidOut = true
         }
     }
@@ -79,31 +108,76 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     private func setupContent() {
         sidebar.openFile = { [weak self] url in
             guard let self else { return }
-            (NSApp.delegate as? AppDelegate)?.open(url, workspace: self.markdown?.workspace, alongside: self.window)
+            (NSApp.delegate as? AppDelegate)?.open(url, workspace: self.workspace, alongside: self.window)
         }
-        sidebar.setFolder(markdown?.workspace)
+        sidebar.setFolder(workspace)
         sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebar)
-        sidebarItem.minimumThickness = 160
+        sidebarItem.minimumThickness = 200
         sidebarItem.maximumThickness = 360
-        sidebarItem.isCollapsed = markdown?.workspace == nil
+        sidebarItem.isCollapsed = workspace == nil
         split.addSplitViewItem(sidebarItem)
         let editorContainer = NSViewController()
-        let container = NSView()
+        let container = EditorContentView()
+        container.topInsetChanged = { [weak self] inset in
+            guard let self else { return }
+            self.topInset = inset
+            self.updateTopInset()
+        }
+        // Blend the live, scrolling document beneath the toolbar. No mirrored
+        // background extension is involved.
+        let background = NSVisualEffectView()
+        background.material = .titlebar
+        background.blendingMode = .withinWindow
+        // Keep the lighter material when unfocused; native toolbar controls
+        // still dim normally. Only fade the backdrop, never the controls.
+        background.state = .active
+        background.alphaValue = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.85
+        background.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(background)
+        NSLayoutConstraint.activate([
+            background.topAnchor.constraint(equalTo: container.topAnchor),
+            background.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            background.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            background.bottomAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor)
+        ])
         status.font = .systemFont(ofSize: 11)
         status.textColor = .secondaryLabelColor
-        for child in [webView, status] { child.translatesAutoresizingMaskIntoConstraints = false; container.addSubview(child) }
+        if markdown != nil {
+            webView.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(webView, positioned: .below, relativeTo: background)
+            status.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(status)
+            NSLayoutConstraint.activate([
+                webView.topAnchor.constraint(equalTo: container.topAnchor),
+                webView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                webView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                webView.bottomAnchor.constraint(equalTo: status.topAnchor, constant: -5),
+                status.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+                status.bottomAnchor.constraint(equalTo: container.safeAreaLayoutGuide.bottomAnchor, constant: -6),
+                status.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -10)
+            ])
+        }
+        // Transparent titlebars do not reliably draw AppKit's titlebar separator.
+        // Keep a native separator at the content edge.
+        let separator = NSBox()
+        separator.boxType = .separator
+        separator.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(separator)
         NSLayoutConstraint.activate([
-            webView.topAnchor.constraint(equalTo: container.topAnchor), webView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: container.trailingAnchor), webView.bottomAnchor.constraint(equalTo: status.topAnchor, constant: -5),
-            status.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14), status.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
-            status.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -10)
+            separator.topAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor),
+            separator.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            separator.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            separator.heightAnchor.constraint(equalToConstant: 1)
         ])
         editorContainer.view = container
-        split.addSplitViewItem(NSSplitViewItem(viewController: editorContainer))
+        let editorItem = NSSplitViewItem(viewController: editorContainer)
+        editorItem.minimumThickness = 900
+        split.addSplitViewItem(editorItem)
         window?.contentViewController = split
     }
 
     func setWorkspace(_ url: URL) {
+        workspace = url
         markdown?.workspace = url
         window?.tabbingIdentifier = url.path
         sidebar.setFolder(url)
@@ -113,9 +187,17 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
 
     func initialDocument() -> [String: Any] {
         guard let markdown else { return [:] }
+        window?.contentView?.layoutSubtreeIfNeeded()
         return ["source": markdown.mirror.buffer.text, "session": markdown.mirror.session,
-                "position": markdown.position, "dark": isDark,
+                "position": markdown.position, "dark": isDark, "plainText": markdown.fileType == "public.plain-text", "topInset": topInset,
                 "diagnostics": (NSApp.delegate as? AppDelegate)?.testing == true]
+    }
+
+    private func updateTopInset() {
+        guard isReady else { return }
+        Task { @MainActor in
+            try? await call("window.coflat.setTopInset(inset)", arguments: ["inset": topInset])
+        }
     }
 
     var isDark: Bool { window?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua }
@@ -140,6 +222,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
             switch type {
             case "initialized":
                 isReady = true; recovering = false
+                updateTopInset()
                 updateStatus()
                 if crashes > 0 { notice("Editor restored from the latest synchronized text. Undo history was reset.") }
                 initialized?()
@@ -303,20 +386,45 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         updateStatus()
         (NSApp.delegate as? AppDelegate)?.rememberSession()
     }
+    func windowWillClose(_ notification: Notification) {
+        if markdown == nil {
+            dispose()
+            (NSApp.delegate as? AppDelegate)?.workspaceDidClose(self)
+        }
+    }
     @objc func toggleSidebar(_ sender: Any?) { sidebarItem.animator().isCollapsed.toggle() }
     @objc func openFolder(_ sender: Any?) { (NSApp.delegate as? AppDelegate)?.openFolder(sender) }
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.toggleSidebar, .init("openFolder"), .flexibleSpace] }
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.toggleSidebar, .init("openFolder"), .flexibleSpace] }
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.init("sidebarMenu"), .sidebarTrackingSeparator, .flexibleSpace] }
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.flexibleSpace] + toolbarAllowedItemIdentifiers(toolbar) }
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        let item = NSToolbarItem(itemIdentifier: identifier)
-        if identifier == .toggleSidebar {
-            item.label = "Toggle Sidebar"; item.image = NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: item.label)
-            item.target = self; item.action = #selector(toggleSidebar)
-        } else if identifier.rawValue == "openFolder" {
-            item.label = "Open Folder"; item.image = NSImage(systemSymbolName: "folder.badge.plus", accessibilityDescription: item.label)
-            item.target = self; item.action = #selector(openFolder)
-        }
+        guard identifier.rawValue == "sidebarMenu" else { return nil }
+        let item = NSMenuToolbarItem(itemIdentifier: identifier)
+        item.label = "Sidebar"
+        item.toolTip = "Sidebar and Folder Options"
+        item.image = NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: item.toolTip)
+        item.isBordered = true
+        item.visibilityPriority = .high
+        item.showsIndicator = true
+        let menu = NSMenu(title: "Sidebar")
+        menu.delegate = self
+        menu.autoenablesItems = false
+        let toggle = NSMenuItem(title: "Hide Sidebar", action: #selector(toggleSidebar), keyEquivalent: "")
+        toggle.target = self
+        toggle.image = NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: nil)
+        menu.addItem(toggle)
+        menu.addItem(.separator())
+        let open = NSMenuItem(title: "Open Folder…", action: #selector(openFolder), keyEquivalent: "")
+        open.target = self
+        open.image = NSImage(systemSymbolName: "folder.badge.plus", accessibilityDescription: nil)
+        menu.addItem(open)
+        menuNeedsUpdate(menu)
+        item.menu = menu
         return item
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.items.first?.title = sidebarItem.isCollapsed ? "Show Sidebar" : "Hide Sidebar"
+        menu.items.first?.isEnabled = workspace != nil
     }
 
     func dispose() {

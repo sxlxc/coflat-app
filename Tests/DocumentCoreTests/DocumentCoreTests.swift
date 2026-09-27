@@ -28,6 +28,12 @@ import Testing
     #expect(buffer.data() == Data("\u{feff}one\r\nTWO\r\nnew\nthree\r\n".utf8))
 }
 
+@Test func binaryFilesAreNotTreatedAsEditableText() throws {
+    #expect(throws: DocumentError.binaryFile) { try TextBuffer(data: Data([65, 0, 66])) }
+    let source = "\tkey=value\n中文 😀\n"
+    #expect(try TextBuffer(data: Data(source.utf8)).text == source)
+}
+
 @Test func utf16BatchChangesAndAtomicRejection() throws {
     var buffer = TextBuffer(text: "😀 e\u{301}\n中文")
     try buffer.apply([TextEdit(from: 0, to: 2, insert: "🙂"), TextEdit(from: 7, to: 8, insert: "字")])

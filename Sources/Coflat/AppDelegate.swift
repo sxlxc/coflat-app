@@ -6,6 +6,9 @@ import UniformTypeIdentifiers
 final class DocumentController: NSDocumentController {
     override var defaultType: String? { "net.daringfireball.markdown" }
     override func documentClass(forType typeName: String) -> AnyClass? { MarkdownDocument.self }
+    override func typeForContents(of url: URL) throws -> String {
+        ["md", "markdown"].contains(url.pathExtension.lowercased()) ? "net.daringfireball.markdown" : UTType.plainText.identifier
+    }
 }
 
 struct SessionEntry: Codable {
@@ -24,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     let testing = false
     #endif
     private var restoring = false
+    private var workspaceWindows: [EditorWindowController] = []
 
     var current: EditorWindowController? { NSApp.keyWindow?.windowController as? EditorWindowController }
 
@@ -42,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     @objc func newDocument(_ sender: Any?) {
-        _ = makeDocument(workspace: current?.markdown?.workspace, alongside: current?.window)
+        _ = makeDocument(workspace: current?.workspace, alongside: current?.window)
     }
 
     @discardableResult
@@ -54,6 +58,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         document.makeWindowControllers()
         if let alongside, let window = document.editorController?.window { alongside.addTabbedWindow(window, ordered: .above) }
         document.showWindows()
+        if let placeholder = alongside?.windowController as? EditorWindowController, placeholder.markdown == nil {
+            placeholder.close()
+        }
         return document
     }
 
@@ -76,22 +83,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 alongside.addTabbedWindow(window, ordered: .above)
             }
             document.showWindows()
+            if let placeholder = alongside?.windowController as? EditorWindowController, placeholder.markdown == nil {
+                placeholder.close()
+            }
             if !alreadyOpen, let placeholder = (alongside?.windowController as? EditorWindowController)?.markdown,
                placeholder.fileURL == nil, !placeholder.isDocumentEdited, placeholder.mirror.buffer.text.isEmpty {
                 placeholder.close()
             }
             rememberSession()
             return document
-        } catch { NSApp.presentError(error); return nil }
+        } catch {
+            if testing { print("OPEN FAILED \(canonical.path): \(error)") }
+            else { NSApp.presentError(error) }
+            return nil
+        }
     }
 
     @objc func openDocument(_ sender: Any?) {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [UTType("net.daringfireball.markdown") ?? .plainText]
+        panel.allowedContentTypes = [.text]
+        panel.allowsOtherFileTypes = true
         panel.allowsMultipleSelection = true
         panel.begin { [weak self] result in
             guard result == .OK, let self else { return }
-            for url in panel.urls { self.open(url, workspace: self.current?.markdown?.workspace, alongside: self.current?.window) }
+            for url in panel.urls { self.open(url, workspace: self.current?.workspace, alongside: self.current?.window) }
         }
     }
 
@@ -102,12 +117,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         panel.prompt = "Open Folder"
         panel.begin { [weak self] result in
             guard result == .OK, let url = panel.url?.resolvingSymlinksInPath(), let self else { return }
-            if let current = self.current, current.markdown?.workspace == nil {
-                current.setWorkspace(url)
-            } else {
-                _ = self.makeDocument(workspace: url)
-            }
+            self.openWorkspace(url)
         }
+    }
+
+    @discardableResult
+    func openWorkspace(_ url: URL) -> EditorWindowController {
+        let folder = url.standardizedFileURL.resolvingSymlinksInPath()
+        if let existing = workspaceWindows.first(where: { $0.workspace == folder }) {
+            existing.showWindow(nil)
+            return existing
+        }
+        let previous = current
+        let controller = EditorWindowController(workspace: folder)
+        workspaceWindows.append(controller)
+        controller.showWindow(nil)
+        if let placeholder = previous?.markdown, placeholder.fileURL == nil,
+           !placeholder.isDocumentEdited, placeholder.mirror.buffer.text.isEmpty {
+            placeholder.close()
+        }
+        return controller
+    }
+
+    func workspaceDidClose(_ controller: EditorWindowController) {
+        workspaceWindows.removeAll { $0 === controller }
     }
 
     func application(_ sender: NSApplication, openFiles filenames: [String]) {
@@ -144,7 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             default: return current?.isReady == true
             }
         }
-        if menuItem.action == #selector(toggleSidebar) { return current?.markdown?.workspace != nil }
+        if menuItem.action == #selector(toggleSidebar) { return current?.workspace != nil }
         return true
     }
 
@@ -188,8 +221,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             } else if record.source != record.baseline || !record.source.isEmpty {
                 do {
                     let document = MarkdownDocument()
-                    try document.read(from: record.source, ofType: "net.daringfireball.markdown")
-                    document.fileType = "net.daringfireball.markdown"
+                    let type = try record.fileType ?? file.map { try documents.typeForContents(of: $0) } ?? "net.daringfireball.markdown"
+                    try document.read(from: record.source, ofType: type)
+                    document.fileType = type
                     document.workspace = workspace
                     document.position = record.position
                     let disk = file.flatMap { try? Data(contentsOf: $0) }

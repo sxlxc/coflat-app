@@ -1,16 +1,20 @@
-import { mountEditor, type MountedEditor } from "@chaoxu/coflat";
+import { mountEditor } from "@chaoxu/coflat";
 import { redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { openSearchPanel, findNext, findPrevious } from "@codemirror/search";
 import { EditorView, ViewPlugin } from "@codemirror/view";
+import type { ChangeSet } from "@codemirror/state";
 import "@chaoxu/coflat/style.css";
 import "./style.css";
 import { Bridge, type NativeMessage, type TextEdit } from "./bridge";
+import { mountTextEditor, type EditorSurface } from "./text-editor";
 
 interface InitialDocument {
   readonly source: string;
   readonly session: string;
   readonly position: number;
   readonly dark: boolean;
+  readonly plainText: boolean;
+  readonly topInset: number;
   readonly diagnostics?: boolean;
 }
 
@@ -23,6 +27,7 @@ declare global {
       release(): void;
       command(command: string): boolean;
       appearance(dark: boolean): void;
+      setTopInset(inset: number): void;
       notice(message: string): void;
       inspect(): Record<string, unknown>;
       insert(text: string, position?: number): void;
@@ -36,13 +41,15 @@ const notice = document.querySelector<HTMLElement>("#notice");
 if (!parent || !notice) throw new Error("Missing editor shell");
 const root = parent;
 const notification = notice;
-let editor: MountedEditor | null = null;
+let editor: EditorSurface | null = null;
 let view: EditorView | null = null;
 let bridge: Bridge | null = null;
 let statusTimer: ReturnType<typeof setTimeout> | undefined;
 let bibliographyStatus: unknown = null;
 const bridgeTimings: number[] = [];
 let diagnostics = false;
+let topInset = 0;
+let contentTopPadding = 0;
 const post = (message: NativeMessage): Promise<unknown> => window.webkit.messageHandlers.coflat.postMessage(message);
 
 function showNotice(message: string): void {
@@ -53,6 +60,16 @@ function showNotice(message: string): void {
 function appearance(dark: boolean): void {
   document.documentElement.dataset.theme = dark ? "dark" : "light";
   document.documentElement.style.colorScheme = dark ? "dark" : "light";
+}
+
+function setTopInset(inset: number): void {
+  topInset = Math.max(0, inset);
+  root.style.setProperty("--toolbar-inset", `${topInset}px`);
+  notification.style.top = `${topInset + 10}px`;
+  if (view) {
+    view.contentDOM.style.paddingTop = `${contentTopPadding + topInset}px`;
+    view.requestMeasure();
+  }
 }
 
 function status(): void {
@@ -80,24 +97,32 @@ function initialize(initial: InitialDocument): void {
   bridgeTimings.length = 0;
   const current = new Bridge(initial.session, post);
   bridge = current;
-  editor = mountEditor({
+  const onChange = (changes: ChangeSet): void => {
+    const start = initial.diagnostics ? performance.now() : 0;
+    const edits: TextEdit[] = [];
+    changes.iterChanges((from, to, _newFrom, _newTo, inserted) => {
+      edits.push({ from, to, insert: inserted.toString() });
+    });
+    void current.change(edits).catch((error: unknown) => {
+      if (bridge === current) showNotice(`Changes are held in the editor. Save to retry synchronization. ${String(error)}`);
+    });
+    status();
+    if (initial.diagnostics) {
+      bridgeTimings.push(performance.now() - start);
+      if (bridgeTimings.length > 200) bridgeTimings.shift();
+    }
+  };
+  const extensions = [EditorView.scrollMargins.of(() => ({ top: topInset })), ViewPlugin.define((mounted) => {
+    view = mounted;
+    return { destroy() { if (view === mounted) view = null; } };
+  })];
+  root.setAttribute("aria-label", initial.plainText ? "Text document" : "Markdown document");
+  editor = initial.plainText ? mountTextEditor({
+    parent: root, doc: initial.source, onChange, onSelectionChange: status, extensions,
+  }) : mountEditor({
     parent: root,
     doc: initial.source,
-    onDocumentChange({ changes }) {
-      const start = initial.diagnostics ? performance.now() : 0;
-      const edits: TextEdit[] = [];
-      changes.iterChanges((from, to, _newFrom, _newTo, inserted) => {
-        edits.push({ from, to, insert: inserted.toString() });
-      });
-      void current.change(edits).catch((error: unknown) => {
-        if (bridge === current) showNotice(`Changes are held in the editor. Save to retry synchronization. ${String(error)}`);
-      });
-      status();
-      if (initial.diagnostics) {
-        bridgeTimings.push(performance.now() - start);
-        if (bridgeTimings.length > 200) bridgeTimings.shift();
-      }
-    },
+    onDocumentChange: ({ changes }) => onChange(changes),
     onCursorContextChange: status,
     async readTextResource(path) {
       const result = await post({ type: "textResource", session: initial.session, path });
@@ -117,11 +142,10 @@ function initialize(initial: InitialDocument): void {
         void post({ type: "bibliography", session: initial.session, status: value }).catch(() => {});
       },
     },
-    extensions: [ViewPlugin.define((mounted) => {
-      view = mounted;
-      return { destroy() { if (view === mounted) view = null; } };
-    })],
+    extensions,
   });
+  contentTopPadding = view ? parseFloat(getComputedStyle((view as EditorView).contentDOM).paddingTop) || 0 : 0;
+  setTopInset(initial.topInset);
   if (initial.position > 0) editor.scrollToPosition(initial.position, { select: true, center: true });
   editor.focus();
   void post({ type: "initialized", session: initial.session }).catch((error: unknown) => showNotice(String(error)));
@@ -174,7 +198,7 @@ function command(name: string): boolean {
 }
 
 window.coflat = {
-  initialize, snapshot, command, appearance, notice: showNotice,
+  initialize, snapshot, command, appearance, setTopInset, notice: showNotice,
   release() { root.inert = false; },
   insert(text, position) { editor?.insertText(text, position === undefined ? {} : { position }); },
   async measure(position) {

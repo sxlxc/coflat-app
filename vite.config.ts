@@ -17,5 +17,15 @@ export default defineConfig({
     outDir: "../web-dist",
     emptyOutDir: true,
     sourcemap: false,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: "math", test: /[/\\]coflat[/\\]dist[/\\]shared[/\\]math-/ },
+            { name: "codemirror", test: /[/\\]node_modules[/\\]@codemirror[/\\]/ },
+          ],
+        },
+      },
+    },
   },
 });
