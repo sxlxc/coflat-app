@@ -1,0 +1,9 @@
+html, body { margin: 0; height: 100%; overflow: hidden; }
+body { background: var(--cf-bg); color: var(--cf-fg); }
+#editor { height: 100%; }
+#editor .cm-editor { height: 100%; }
+#editor .cm-scroller { overflow: auto; }
+:root { --cf-code-font: "SF Mono", Menlo, monospace; }
+#notice { position: fixed; z-index: 100; inset: 10px 16px auto; border: 1px solid var(--cf-border); border-radius: 8px; padding: 9px 12px; background: var(--cf-subtle); color: var(--cf-fg); font: 12px -apple-system, sans-serif; }
+.cm-search { font: 13px -apple-system, sans-serif; }
+button, input { font: inherit; }

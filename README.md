@@ -1,0 +1,67 @@
+# Coflat for macOS
+
+A small native macOS 27 application for the sibling Coflat Pandoc Markdown editor. Swift/AppKit owns windows, document tabs, folders, and persistence; system WebKit hosts Coflat's single CST-backed editing surface.
+
+The app runs entirely from its bundle. Bun, Node, Pandoc, a web server, and the source checkout are not runtime requirements.
+
+## Build and run
+
+Requires Apple Silicon, macOS 27, the macOS 27 command-line tools with Swift 6.4, and Bun 1.4.2. The `coflat` checkout must be beside `coflat-app`.
+
+```sh
+cd coflat-app
+bun install --frozen-lockfile
+bun run build
+open build/Coflat.app
+```
+
+The build refreshes Coflat's public distribution, bundles its exported editor/styles and runtime peers, compiles an optimized Swift executable, generates the app icon, collects license notices, and ad-hoc signs `build/Coflat.app`. You can move that app to another folder on this Mac. It does not require full Xcode or a developer signing account.
+
+The frontend resolves `@chaoxu/coflat` to the sibling's **public `dist` entrypoints**, using Vite aliases and a TypeScript path mapping. It never imports Coflat's private editor/parser sources. Runtime peers are deduplicated in the app bundle. The sibling's lockfile pins its bundled parser and KaTeX patch; this project's lockfile pins the host and external peers.
+
+## Use
+
+- **Command-N:** new document. **Command-O:** open Markdown files. **Shift-Command-O:** open a project folder.
+- Select a Markdown file in the native sidebar to open or focus its document tab. Each tab retains its editor, selection, and undo history. The Window menu supports moving a tab into its own window.
+- Named documents autosave. **Command-S** explicitly saves; **Shift-Command-S** saves under another name. Closing an untitled document asks where to save it.
+- **Command-Z / Shift-Command-Z:** undo/redo. **Command-F:** find and replace. **Command-G / Shift-Command-G:** next/previous match.
+- **Control-Command-S:** toggle the folder sidebar. Appearance follows the system.
+- Images, bibliography files, and CSL files resolve relative to the Markdown file, within its open project folder. Standalone documents use their containing directory. Parent-directory references work inside the selected project. Remote resources are not loaded; external web links open in your default browser.
+
+The sidebar lists `.md` and `.markdown` files and loads directories on demand. Hidden directories, symlinks, and common generated folders are omitted. Use Finder for file management. Reopen a document to refresh externally edited bibliography/image resources.
+
+## Persistence and recovery
+
+The editor/CST publishes the authoritative Markdown text. A private bridge delivers ordered, revisioned UTF-16 changes to a native persistence mirror. Full snapshots are used for initialization and explicit resynchronization, rather than being sent on every keystroke. Saves wait for pending acknowledgements; overlapping saves are serialized. Native file writes use NSDocument's safe-write path with immutable snapshots.
+
+The native codec retains the UTF-8 BOM and existing LF, CRLF, or CR separators, including mixed endings. New line breaks use the document's most common separator. Invalid UTF-8 is rejected. The editor and bridge use normalized LF coordinates.
+
+Clean documents reload external edits. Autosave pauses when the disk version conflicts with local changes; an explicit save offers a replacement decision. Save As can keep both copies. A renderer restart restores the latest native-acknowledged text and resets undo history. A stalled renderer times out without blocking the native interface; Save As remains available for the synchronized text.
+
+While editing, private recovery checkpoints are written approximately once per second to `~/Library/Application Support/Coflat/Recovery`. They protect untitled documents and edits not yet autosaved to the original. Following an abnormal exit, drafts are restored; if the original changed independently, recovered edits open as an untitled copy. A crash may lose changes that had not reached a checkpoint; a WebKit-only crash may lose changes not yet acknowledged by native code. Normal close removes the recovery record after the document close decision.
+
+The application remembers named documents, folders, caret positions, and window geometry across launches. Untitled crash recovery is separate from that session list.
+
+## Verification
+
+```sh
+bun run check              # TypeScript, bridge tests, native Swift Testing
+bun run test:integration   # Launches an isolated native test app and real WKWebViews
+python3 scripts/measure-launch.py # Ten fresh-process launch and memory samples
+```
+
+The native test wrapper supplies Swift Testing framework/plugin paths missing from the macOS 27 command-line tools' SwiftPM defaults. The app uses SwiftPM's native build backend, which works without an Xcode project. Test-only entrypoints are excluded from release builds.
+
+Integration fixtures exercise actual bundle loading, CST/source agreement, Unicode, undo/redo, CRLF saving, tabs, renderer recovery, external edits/conflicts, Save As, local bibliography/images, search, a roughly 700 KB paper, and release of closed document controllers. They write screenshots under `build/test-results` and report measured typing/bridge times. Recovery storage and preferences are isolated from the production app.
+
+See [PERFORMANCE.md](PERFORMANCE.md) for measured results and unmet performance targets. Enable Safari inspection in a debug build with `COFLAT_INSPECTOR=1`; it is disabled by default and unavailable in release builds.
+
+Before distribution, manually exercise Chinese/Japanese IME composition, VoiceOver, clipboard interactions with other applications, Save/Cancel sheets, and both system appearances. Simulated renderer-termination tests exercise the recovery handler; they do not forcibly terminate unrelated WebKit processes.
+
+## Boundaries
+
+This release is for local use and is ad-hoc signed, not notarized or App Store sandboxed. Its resource handler confines document resources to the selected file/folder context and does not expose a general filesystem bridge. AppKit and WebKit APIs are public.
+
+Coflat's current editor/parser behavior is retained. Large structural edits can cost more than localized typing; timing results are not a latency guarantee for every Pandoc construct. Publication preview/export remains with the existing Pandoc/Lua tools. The app introduces no second parser, editor mode, or public Coflat API changes.
+
+Build outputs, dependency directories, screenshots, and generated icons are ignored. The app includes Coflat's MIT license and generated third-party notices.

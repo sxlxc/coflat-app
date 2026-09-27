@@ -1,0 +1,217 @@
+import { mountEditor, type MountedEditor } from "@chaoxu/coflat";
+import { redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
+import { openSearchPanel, findNext, findPrevious } from "@codemirror/search";
+import { EditorView, ViewPlugin } from "@codemirror/view";
+import "@chaoxu/coflat/style.css";
+import "./style.css";
+import { Bridge, type NativeMessage, type TextEdit } from "./bridge";
+
+interface InitialDocument {
+  readonly source: string;
+  readonly session: string;
+  readonly position: number;
+  readonly dark: boolean;
+  readonly diagnostics?: boolean;
+}
+
+declare global {
+  interface Window {
+    webkit: { messageHandlers: { coflat: { postMessage(message: NativeMessage): Promise<unknown> } } };
+    coflat: {
+      initialize(document: InitialDocument): void;
+      snapshot(hold?: boolean): Promise<{ session: string; revision: number; source: string; position: number }>;
+      release(): void;
+      command(command: string): boolean;
+      appearance(dark: boolean): void;
+      notice(message: string): void;
+      inspect(): Record<string, unknown>;
+      insert(text: string, position?: number): void;
+      measure(position: number): Promise<Record<string, unknown>>;
+    };
+  }
+}
+
+const parent = document.querySelector<HTMLElement>("#editor");
+const notice = document.querySelector<HTMLElement>("#notice");
+if (!parent || !notice) throw new Error("Missing editor shell");
+const root = parent;
+const notification = notice;
+let editor: MountedEditor | null = null;
+let view: EditorView | null = null;
+let bridge: Bridge | null = null;
+let statusTimer: ReturnType<typeof setTimeout> | undefined;
+let bibliographyStatus: unknown = null;
+const bridgeTimings: number[] = [];
+let diagnostics = false;
+const post = (message: NativeMessage): Promise<unknown> => window.webkit.messageHandlers.coflat.postMessage(message);
+
+function showNotice(message: string): void {
+  notification.textContent = message;
+  notification.hidden = message.length === 0;
+}
+
+function appearance(dark: boolean): void {
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  document.documentElement.style.colorScheme = dark ? "dark" : "light";
+}
+
+function status(): void {
+  clearTimeout(statusTimer);
+  statusTimer = setTimeout(() => {
+    if (!view || !bridge) return;
+    const current = bridge;
+    const head = view.state.selection.main.head;
+    void post({
+      type: "status", session: bridge.session, position: head,
+      line: view.state.doc.lineAt(head).number,
+      canUndo: undoDepth(view.state) > 0, canRedo: redoDepth(view.state) > 0,
+    }).catch((error: unknown) => { if (bridge === current) showNotice(String(error)); });
+  }, 120);
+}
+
+function initialize(initial: InitialDocument): void {
+  root.inert = false;
+  clearTimeout(statusTimer);
+  editor?.unmount();
+  appearance(initial.dark);
+  showNotice("");
+  bibliographyStatus = null;
+  diagnostics = initial.diagnostics === true;
+  bridgeTimings.length = 0;
+  const current = new Bridge(initial.session, post);
+  bridge = current;
+  editor = mountEditor({
+    parent: root,
+    doc: initial.source,
+    onDocumentChange({ changes }) {
+      const start = initial.diagnostics ? performance.now() : 0;
+      const edits: TextEdit[] = [];
+      changes.iterChanges((from, to, _newFrom, _newTo, inserted) => {
+        edits.push({ from, to, insert: inserted.toString() });
+      });
+      void current.change(edits).catch((error: unknown) => {
+        if (bridge === current) showNotice(`Changes are held in the editor. Save to retry synchronization. ${String(error)}`);
+      });
+      status();
+      if (initial.diagnostics) {
+        bridgeTimings.push(performance.now() - start);
+        if (bridgeTimings.length > 200) bridgeTimings.shift();
+      }
+    },
+    onCursorContextChange: status,
+    async readTextResource(path) {
+      const result = await post({ type: "textResource", session: initial.session, path });
+      if (typeof result !== "string") throw new Error("Invalid text resource response");
+      return result;
+    },
+    async readImageResource(path) {
+      const resource = await post({ type: "imageResource", session: initial.session, path });
+      if (typeof resource !== "string") throw new Error("Invalid image resource response");
+      const response = await fetch(resource);
+      if (!response.ok) throw new Error(`Image could not be loaded (${response.status})`);
+      return response.blob();
+    },
+    statusEvents: {
+      onBibliographyStatusChange(value) {
+        bibliographyStatus = value;
+        void post({ type: "bibliography", session: initial.session, status: value }).catch(() => {});
+      },
+    },
+    extensions: [ViewPlugin.define((mounted) => {
+      view = mounted;
+      return { destroy() { if (view === mounted) view = null; } };
+    })],
+  });
+  if (initial.position > 0) editor.scrollToPosition(initial.position, { select: true, center: true });
+  editor.focus();
+  void post({ type: "initialized", session: initial.session }).catch((error: unknown) => showNotice(String(error)));
+  status();
+}
+
+async function snapshot(hold = false): Promise<{ session: string; revision: number; source: string; position: number }> {
+  if (!bridge || !editor || !view) throw new Error("Editor is still loading");
+  const current = bridge;
+  if (view.composing) {
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => { cleanup(); reject(new Error("Finish text composition before saving.")); }, 10000);
+      const finished = (): void => { cleanup(); setTimeout(resolve, 0); };
+      const cleanup = (): void => { clearTimeout(timeout); root.removeEventListener("compositionend", finished); };
+      root.addEventListener("compositionend", finished, { once: true });
+    });
+  }
+  if (hold) root.inert = true;
+  for (;;) {
+    const revision = current.revision;
+    try {
+      await current.flush();
+    } catch {
+      await current.resynchronize(editor.getDoc());
+      showNotice("");
+    }
+    if (bridge !== current) throw new Error("Document was reloaded during save");
+    if (revision === current.revision) break;
+  }
+  return { session: current.session, revision: current.revision, source: editor.getDoc(), position: view.state.selection.main.head };
+}
+
+function command(name: string): boolean {
+  if (!view) return false;
+  switch (name) {
+    case "undo": return undo(view);
+    case "redo": return redo(view);
+    case "find": return openSearchPanel(view);
+    case "findNext": return findNext(view);
+    case "findPrevious": return findPrevious(view);
+    case "selectAll": {
+      const focused = document.activeElement;
+      if (focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement) focused.select();
+      else view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } });
+      return true;
+    }
+    case "focus": view.focus(); return true;
+    default: return false;
+  }
+}
+
+window.coflat = {
+  initialize, snapshot, command, appearance, notice: showNotice,
+  release() { root.inert = false; },
+  insert(text, position) { editor?.insertText(text, position === undefined ? {} : { position }); },
+  async measure(position) {
+    if (!diagnostics || !view || !editor || !bridge) throw new Error("Diagnostics are unavailable");
+    editor.scrollToPosition(position, { select: true, center: true });
+    await document.fonts.ready;
+    const durations: number[] = [];
+    for (let index = 0; index < 70; index++) {
+      const start = performance.now();
+      view.dispatch({ changes: { from: position, to: position + index % 2, insert: index % 2 ? "" : "x" }, userEvent: "input.type" });
+      if (index >= 20) durations.push(performance.now() - start);
+    }
+    await bridge.flush();
+    const p95 = (values: readonly number[]): number => [...values].sort((a, b) => a - b)[Math.ceil(values.length * 0.95) - 1] ?? 0;
+    return { dispatch_p95_ms: p95(durations), bridge_p95_ms: p95(bridgeTimings), synchronized: editor.getDoc() === editor.getCst()?.text };
+  },
+  inspect() {
+    return {
+      source: editor?.getDoc(), cstText: editor?.getCst()?.text,
+      revision: bridge?.revision, session: bridge?.session,
+      canUndo: view ? undoDepth(view.state) > 0 : false,
+      math: document.querySelectorAll(".katex").length,
+      images: [...document.images].map((image) => ({ complete: image.complete, width: image.naturalWidth, src: image.src, title: image.title })),
+      errors: notification.hidden ? "" : notification.textContent,
+      bibliography: bibliographyStatus,
+      bridgeTimings,
+    };
+  },
+};
+
+document.addEventListener("click", (event) => {
+  const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null;
+  if (anchor instanceof HTMLAnchorElement && bridge && /^https?:|^mailto:/i.test(anchor.getAttribute("href") ?? "")) {
+    event.preventDefault();
+    void post({ type: "openLink", session: bridge.session, url: anchor.href }).catch((error: unknown) => showNotice(String(error)));
+  }
+});
+window.addEventListener("error", (event) => showNotice(event.message));
+window.addEventListener("unhandledrejection", (event) => showNotice(String(event.reason)));
+void post({ type: "ready", session: "" }).then((value) => initialize(value as InitialDocument)).catch((error: unknown) => showNotice(String(error)));

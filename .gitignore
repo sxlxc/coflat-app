@@ -1,0 +1,7 @@
+.build/
+build/
+web-dist/
+node_modules/
+.DS_Store
+.swiftpm/
+test-results/
