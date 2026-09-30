@@ -22,7 +22,7 @@ The frontend resolves `@chaoxu/coflat` to the sibling's **public `dist` entrypoi
 ## Use
 
 - **Command-N:** new Markdown document. **Command-O:** open Markdown or UTF-8 text files. **Shift-Command-O:** open a project folder.
-- Opening a folder shows a blank workspace until you select a file or create a document. It does not create an untitled draft.
+- Opening a folder shows a workspace with a file-selection hint and a New Document action. It does not create an untitled draft. Reopening an active project focuses its existing window.
 - Select a text file in the native sidebar to open or focus its document tab. Each tab retains its editor, selection, and undo history. The Window menu supports moving a tab into its own window.
 - Named documents autosave. **Command-S** explicitly saves; **Shift-Command-S** saves under another name. Closing an untitled document asks where to save it.
 - **Command-Z / Shift-Command-Z:** undo/redo. **Command-F:** find and replace. **Command-G / Shift-Command-G:** next/previous match.
@@ -31,9 +31,9 @@ The frontend resolves `@chaoxu/coflat` to the sibling's **public `dist` entrypoi
 
 YAML titles render inline math using the document's math macros. Image previews reveal their Markdown source when selected, so paths and alternative text remain editable.
 
-The native toolbar uses AppKit Liquid Glass (`NSGlassEffectView`) and a thin bottom separator. Unsaved changes show “Edited” beneath the filename; saving or undoing back to saved content clears it. The editor extends to the bottom of the window without a status bar. Dragging an empty area of the top bar moves the window, including above the sidebar. The document scrolls underneath it without mirrored content; initial text and cursor scrolling account for the toolbar and tab bar. The sidebar heading leaves room for the traffic lights.
+The native toolbar uses AppKit's titlebar blur (`NSVisualEffectView`) and a thin bottom separator. Unsaved changes show “Edited” beneath the filename; saving or undoing back to saved content clears it. The editor extends to the bottom of the window without a status bar. Dragging an empty area of the top bar moves the window, including above the sidebar. The document scrolls underneath it without mirrored content; initial text and cursor scrolling account for the toolbar and tab bar. The sidebar heading leaves room for the traffic lights.
 
-The sidebar lists all entries and loads subfolders on demand, including hidden and generated folders. Files ending in `.md` and `.markdown` use the Markdown editor. Other UTF-8 text files, including `.txt`, `.bib`, configuration files, and files without an extension, use a basic monospace editor with line numbers, undo/redo, and Find and Replace. Text files share the same save, autosave, and recovery support. Binary files remain visible but cannot be edited. Symlinks are listed but directories linked through them are not traversed. Use Finder for file management. Reopen a document to refresh externally edited bibliography/image resources.
+The sidebar lists visible entries, including generated folders, and loads subfolders asynchronously on demand. Dotfiles and Finder-hidden entries are omitted; they can still be opened through File → Open. Directory changes refresh only the affected branches. Files ending in `.md` and `.markdown` use the Markdown editor. Other UTF-8 text files, including `.txt`, `.bib`, configuration files, and files without an extension, use a basic monospace editor with line numbers, undo/redo, and Find and Replace. Text files share the same save, autosave, and recovery support. Binary files remain visible but cannot be edited. Symlinks are listed but directories linked through them are not traversed. Use Finder for file management. Reopen a document to refresh externally edited bibliography/image resources.
 
 ## Persistence and recovery
 
@@ -41,11 +41,13 @@ The editor/CST publishes the authoritative Markdown text. A private bridge deliv
 
 The native codec retains the UTF-8 BOM and existing LF, CRLF, or CR separators, including mixed endings. New line breaks use the document's most common separator. Invalid UTF-8 is rejected. The editor and bridge use normalized LF coordinates.
 
-Clean documents reload external edits. Autosave pauses when the disk version conflicts with local changes; an explicit save offers a replacement decision. Save As can keep both copies. A renderer restart restores the latest native-acknowledged text and resets undo history. A stalled renderer times out without blocking the native interface; Save As remains available for the synchronized text.
+Clean documents reload external edits. Autosave pauses when the disk version conflicts with local changes; an explicit save offers a replacement decision. Save As can keep both copies. A renderer restart restores the latest native-acknowledged text and resets undo history. A stalled synchronization call times out without blocking the native interface. Normal Save, Save As, and autosave pause until the editor is ready. A native recovery bar offers **Save Copy…** for the acknowledged text and **Reload…** with a warning about unsynchronized edits. Recovery copies cannot replace the original and do not clear its edited state. Cosmetic JavaScript call timeouts do not disable saving; replacing a page cancels all calls belonging to that page.
 
-While editing, private recovery checkpoints are written approximately once per second to `~/Library/Application Support/Coflat/Recovery`. They protect untitled documents and edits not yet autosaved to the original. Following an abnormal exit, drafts are restored; if the original changed independently, recovered edits open as an untitled copy. A crash may lose changes that had not reached a checkpoint; a WebKit-only crash may lose changes not yet acknowledged by native code. Normal close removes the recovery record after the document close decision.
+While editing, private recovery checkpoints are encoded off the main actor and written approximately once per second. Pending checkpoints are coalesced while storage is busy. They are stored in `~/Library/Application Support/Coflat/Recovery`. They protect untitled documents and edits not yet autosaved to the original. Following an abnormal exit, drafts are restored; if the original changed independently, recovered edits open as an untitled copy. A crash may lose changes that had not reached a checkpoint; a WebKit-only crash may lose changes not yet acknowledged by native code. Normal close removes the recovery record after the document close decision.
 
-The application remembers named documents, folders, caret positions, and window geometry across launches. Untitled crash recovery is separate from that session list.
+The application remembers named documents, tab order and selection, separate windows, empty folder workspaces, caret positions, window geometry, sidebar visibility, and expanded folders across launches. Untitled crash recovery is separate from that session list.
+
+Selecting an already-open standalone document from a project workspace adopts the project's resource root after synchronizing pending edits. The editor is remounted to refresh cached relative resources; this resets undo history.
 
 ## Verification
 
@@ -57,7 +59,7 @@ python3 scripts/measure-launch.py # Ten fresh-process launch and memory samples
 
 Native tests use Swift Testing and SwiftPM's default build system without an Xcode project. Test-only entrypoints are excluded from release builds.
 
-Integration fixtures exercise blank folder workspaces, native toolbar/tab layout, titlebar drag handling, actual bundle loading, CST/source agreement, Unicode, undo/redo, CRLF saving, tabs, renderer recovery, external edits/conflicts, Save As, local bibliography/images, search, a roughly 700 KB paper, and release of closed window controllers. They write compositor screenshots of the app's own windows under `build/test-results`, verify the native titlebar blur responds to underlying content, and report measured typing/bridge times. Recovery storage and preferences are isolated from the production app, and AppKit window restoration is disabled for tests.
+Integration fixtures exercise empty folder workspaces, asynchronous sidebar refresh, 650/850/1200-point layouts, native toolbar/tab layout, titlebar drag handling, actual bundle loading, CST/source agreement, Unicode, undo/redo, CRLF saving, tabs, renderer recovery, stale RPC cancellation, stalled-save protection, recovery copies, workspace adoption, session restoration, external edits/conflicts, Save As, local bibliography/images, search, a roughly 700 KB paper, and release of closed window controllers. They write compositor screenshots of the app's own windows under `build/test-results`, verify the native titlebar blur responds to underlying content, and report measured typing/bridge times. Recovery storage and preferences are isolated from the production app, and AppKit window restoration is disabled for tests. A compositor-only toolbar assertion is reported at the end rather than preventing later persistence tests from running.
 
 See [PERFORMANCE.md](PERFORMANCE.md) for measured results and unmet performance targets. Enable Safari inspection in a debug build with `COFLAT_INSPECTOR=1`; it is disabled by default and unavailable in release builds.
 

@@ -35,10 +35,15 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     #if DEBUG
     private(set) var nativeChangeTimings: [Double] = []
     #endif
-    private var invocations: [UUID: CheckedContinuation<Any?, Error>] = [:]
-    private var deadlines: [UUID: Task<Void, Never>] = [:]
-    private(set) var isReady = false
-    private(set) var recovering = false
+    enum EditorState { case loading, ready, unresponsive, recovering, disposed }
+    private(set) var editorState: EditorState = .loading
+    var isReady: Bool { editorState == .ready }
+    private lazy var rpc: EditorRPC = {
+        let rpc = EditorRPC(webView: webView)
+        rpc.synchronizationTimedOut = { [weak self] in self?.editorDidStall() }
+        return rpc
+    }()
+    private let recoveryBar = NSStackView()
     private(set) var canUndo = false
     private(set) var canRedo = false
     var initialized: (() -> Void)?
@@ -161,9 +166,40 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         ])
         editorContainer.view = container
         let editorItem = NSSplitViewItem(viewController: editorContainer)
-        editorItem.minimumThickness = 900
+        editorItem.minimumThickness = 400
         split.addSplitViewItem(editorItem)
         window?.contentViewController = split
+        setupRecoveryBar(in: container)
+        if markdown == nil {
+            let hint = NSTextField(labelWithString: "Choose a file in the sidebar, or create a document.")
+            hint.textColor = .secondaryLabelColor
+            hint.alignment = .center
+            let button = NSButton(title: "New Document", target: NSApp.delegate, action: #selector(AppDelegate.newDocument(_:)))
+            let emptyState = NSStackView(views: [hint, button])
+            emptyState.orientation = .vertical
+            emptyState.spacing = 12
+            emptyState.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(emptyState)
+            NSLayoutConstraint.activate([
+                emptyState.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+                emptyState.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                emptyState.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -32)
+            ])
+        }
+    }
+
+    var sidebarVisible: Bool { !sidebarItem.isCollapsed }
+    var expandedFolders: [String] { sidebar.expandedFolders }
+    func restoreLayout(_ session: WindowSession) {
+        if let window {
+            let frame = NSRectFromString(session.frame)
+            if frame.width >= window.minSize.width, frame.height >= window.minSize.height,
+               NSScreen.screens.contains(where: { $0.visibleFrame.intersects(frame) }) {
+                window.setFrame(frame, display: true)
+            }
+        }
+        sidebarItem.isCollapsed = !session.sidebarVisible || workspace == nil
+        sidebar.restoreExpandedFolders(session.expandedFolders)
     }
 
     func setWorkspace(_ url: URL) {
@@ -172,6 +208,9 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         window?.tabbingIdentifier = url.path
         sidebar.setFolder(url)
         sidebarItem.isCollapsed = false
+        // Resource providers cache relative paths for a mounted editor. Reload
+        // after the caller has flushed, so the new root takes effect immediately.
+        if isReady { reloadSource() }
         markdown?.checkpoint()
     }
 
@@ -199,9 +238,10 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
             replyHandler(nil, "Invalid editor message"); return
         }
         if type == "ready" {
+            rpc.invalidate()
             markdown.restartSession()
             resources.reset()
-            isReady = false
+            editorState = .loading
             replyHandler(initialDocument(), nil)
             return
         }
@@ -211,9 +251,11 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         do {
             switch type {
             case "initialized":
-                isReady = true; recovering = false
+                editorState = .ready
+                recoveryBar.isHidden = true
                 updateTopInset()
                 updateStatus()
+                if let bibliographyMessage { notice(bibliographyMessage, category: "bibliography") }
                 if crashes > 0 { notice("Editor restored from the latest synchronized text. Undo history was reset.") }
                 initialized?()
             case "change":
@@ -258,7 +300,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
                     let message = info["message"] as? String
                     if message != bibliographyMessage {
                         bibliographyMessage = message
-                        if let message { notice(message) }
+                        notice(message ?? "", category: "bibliography")
                     }
                 }
             default: throw DocumentError.invalidChange
@@ -268,38 +310,19 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     }
 
     @discardableResult
-    func call(_ body: String, arguments: [String: Any] = [:], timeout: Double = 15) async throws -> Any? {
-        guard !disposed else { throw CocoaError(.userCancelled) }
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Any?, Error>) in
-            let id = UUID()
-            invocations[id] = continuation
-            deadlines[id] = Task { @MainActor [weak self] in
-                do { try await Task.sleep(for: .seconds(timeout)) } catch { return }
-                guard let self, let pending = invocations.removeValue(forKey: id) else { return }
-                deadlines.removeValue(forKey: id)
-                isReady = false; recovering = true
-                window?.subtitle = "Editor not responding"
-                pending.resume(throwing: DocumentError.editorTimeout)
-            }
-            webView.callAsyncJavaScript(body, arguments: arguments, in: nil, in: .page) { [weak self] result in
-                guard let self, let pending = invocations.removeValue(forKey: id) else { return }
-                deadlines.removeValue(forKey: id)?.cancel()
-                switch result {
-                case .success(let value): pending.resume(returning: value)
-                case .failure(let error): pending.resume(throwing: error)
-                }
-            }
-        }
+    func call(_ body: String, arguments: [String: Any] = [:], timeout: Double = 15,
+              requiresResponsiveEditor: Bool = false) async throws -> Any? {
+        try await rpc.call(body, arguments: arguments, timeout: timeout, requiresResponsiveEditor: requiresResponsiveEditor)
     }
 
     func flush(hold: Bool = false) async throws {
         guard isReady, let markdown else { throw DocumentError.notReady }
-        guard let result = try await call("return await window.coflat.snapshot(hold)", arguments: ["hold": hold]) as? [String: Any],
-              let source = result["source"] as? String, let session = result["session"] as? String,
+        guard let result = try await call("return await window.coflat.barrier(hold)", arguments: ["hold": hold],
+                                         requiresResponsiveEditor: true) as? [String: Any],
+              let session = result["session"] as? String,
               let revision = result["revision"] as? Int, session == markdown.mirror.session,
               revision <= markdown.mirror.revision else { throw DocumentError.staleRevision }
         // A newer native revision can already have arrived while the JS reply was in flight.
-        if revision == markdown.mirror.revision, !sameSource(source, markdown.mirror.buffer.text) { throw DocumentError.staleRevision }
         markdown.position = result["position"] as? Int ?? markdown.position
     }
 
@@ -315,15 +338,20 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         }
     }
 
-    func notice(_ message: String) {
-        Task { @MainActor in try? await call("window.coflat.notice(message)", arguments: ["message": message]) }
+    func notice(_ message: String, category: String = "general") {
+        guard isReady else { return }
+        Task { @MainActor in
+            try? await call("window.coflat.notice(message, category)", arguments: ["message": message, "category": category])
+        }
     }
 
     func reloadSource() {
         guard let markdown else { return }
+        rpc.invalidate()
         markdown.restartSession()
         resources.reset()
-        isReady = false
+        bibliographyMessage = nil
+        editorState = .loading
         Task { @MainActor in
             do { try await call("window.coflat.initialize(initial)", arguments: ["initial": initialDocument()]) }
             catch { markdown.presentError(error) }
@@ -332,7 +360,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
 
     func updateStatus() {
         guard let markdown else { return }
-        if recovering && !isReady { return }
+        if editorState == .unresponsive || editorState == .recovering { return }
         // NSDocument drives AppKit's native Edited indicator beneath the title.
         // A custom "Edited" subtitle would duplicate that system indicator.
         window?.subtitle = ""
@@ -346,8 +374,54 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         Task { @MainActor in try? await call("window.coflat.appearance(dark)", arguments: ["dark": isDark]) }
     }
 
+    private func setupRecoveryBar(in container: NSView) {
+        let label = NSTextField(wrappingLabelWithString: "Editor unavailable. Saving is paused; a synchronized copy may not include your latest edits.")
+        label.font = .systemFont(ofSize: 12)
+        let copy = NSButton(title: "Save Copy…", target: self, action: #selector(saveRecoveryCopy))
+        let retry = NSButton(title: "Reload…", target: self, action: #selector(retryEditor))
+        recoveryBar.setViews([label, copy, retry], in: .leading)
+        recoveryBar.spacing = 8
+        recoveryBar.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
+        recoveryBar.wantsLayer = true
+        recoveryBar.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        recoveryBar.translatesAutoresizingMaskIntoConstraints = false
+        recoveryBar.isHidden = true
+        container.addSubview(recoveryBar)
+        NSLayoutConstraint.activate([
+            recoveryBar.topAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor),
+            recoveryBar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            recoveryBar.trailingAnchor.constraint(equalTo: container.trailingAnchor)
+        ])
+    }
+
+    private func editorDidStall() {
+        editorState = .unresponsive
+        recoveryBar.isHidden = false
+        window?.subtitle = "Saving paused — editor not responding"
+    }
+
+    @objc private func saveRecoveryCopy(_ sender: Any?) { markdown?.saveSynchronizedCopy(sender) }
+
+    @objc private func retryEditor(_ sender: Any?) {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Reload the editor?"
+        alert.informativeText = "The latest synchronized text will be restored. Edits that have not reached the native document and undo history will be lost. Save a synchronized copy first if needed."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Reload")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertSecondButtonReturn, let self else { return }
+            self.rpc.invalidate()
+            self.editorState = .recovering
+            self.webView.reload()
+        }
+    }
+
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        isReady = false; recovering = true; crashes += 1
+        rpc.invalidate()
+        editorState = .recovering
+        recoveryBar.isHidden = false
+        crashes += 1
         markdown?.checkpoint()
         markdown?.restartSession()
         resources.reset()
@@ -361,7 +435,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
             alert.addButton(withTitle: "Cancel")
             guard let window else { return }
             alert.beginSheetModal(for: window) { [weak self] response in
-                if response == .alertFirstButtonReturn { self?.markdown?.saveAs(nil) }
+                if response == .alertFirstButtonReturn { self?.markdown?.saveSynchronizedCopy(nil) }
                 else if response == .alertSecondButtonReturn { self?.crashes = 0; webView.reload() }
             }
         }
@@ -384,7 +458,10 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
             (NSApp.delegate as? AppDelegate)?.workspaceDidClose(self)
         }
     }
-    @objc func toggleSidebar(_ sender: Any?) { sidebarItem.animator().isCollapsed.toggle() }
+    @objc func toggleSidebar(_ sender: Any?) {
+        sidebarItem.animator().isCollapsed.toggle()
+        (NSApp.delegate as? AppDelegate)?.rememberSession()
+    }
     @objc func openFolder(_ sender: Any?) { (NSApp.delegate as? AppDelegate)?.openFolder(sender) }
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.init("sidebarMenu"), .sidebarTrackingSeparator, .flexibleSpace] }
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.flexibleSpace] + toolbarAllowedItemIdentifiers(toolbar) }
@@ -421,10 +498,8 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
 
     func dispose() {
         guard !disposed else { return }; disposed = true
-        deadlines.values.forEach { $0.cancel() }; deadlines.removeAll()
-        let pending = invocations.values
-        invocations.removeAll()
-        pending.forEach { $0.resume(throwing: CocoaError(.userCancelled)) }
+        editorState = .disposed
+        rpc.dispose()
         appearanceObservation?.invalidate(); appearanceObservation = nil
         sidebar.dispose(); resources.dispose()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "coflat", contentWorld: .page)

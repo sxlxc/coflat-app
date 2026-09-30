@@ -4,6 +4,7 @@ private final class FileNode: NSObject {
     let url: URL
     let directory: Bool
     var children: [FileNode]?
+    var loading: Task<Void, Never>?
     init(_ url: URL, directory: Bool) { self.url = url.standardizedFileURL; self.directory = directory }
 }
 
@@ -14,7 +15,16 @@ final class FolderSidebar: NSViewController, NSOutlineViewDataSource, NSOutlineV
     private var root: FileNode?
     private var watchers: [String: DispatchSourceFileSystemObject] = [:]
     private var refreshWork: DispatchWorkItem?
+    private var changedDirectories: Set<String> = []
+    private var expandedPaths: Set<String> = []
+    private var selectedURL: URL?
+    private var generation = UUID()
     var openFile: ((URL) -> Void)?
+    var expandedFolders: [String] { Array(expandedPaths).sorted() }
+    func restoreExpandedFolders(_ paths: [String]) {
+        expandedPaths = Set(paths)
+        restoreExpandedRows()
+    }
     private var selecting = false
 
     override func loadView() {
@@ -53,34 +63,59 @@ final class FolderSidebar: NSViewController, NSOutlineViewDataSource, NSOutlineV
     func setFolder(_ url: URL?) {
         loadViewIfNeeded()
         dispose()
+        expandedPaths.removeAll()
+        selectedURL = nil
         root = url.map { FileNode($0.standardizedFileURL.resolvingSymlinksInPath(), directory: true) }
         heading.stringValue = url?.lastPathComponent.uppercased() ?? "OPEN A FOLDER"
         heading.toolTip = url?.path
         outline.reloadData()
     }
 
-    private func children(_ node: FileNode) -> [FileNode] {
-        if let cached = node.children { return cached }
-        do {
-            let urls = try FileManager.default.contentsOfDirectory(at: node.url,
-                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles])
-            let nodes = urls.map { url -> FileNode in
-                // A broken link or unreadable entry must not hide its siblings.
-                let attributes = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                // Show links, but do not traverse them into cycles or outside the folder.
-                let directory = attributes?.isDirectory == true && attributes?.isSymbolicLink != true
-                return FileNode(url, directory: directory)
-            }.sorted {
-                if $0.directory != $1.directory { return $0.directory }
-                return $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending
+    private func children(_ node: FileNode, reload: Bool = false) -> [FileNode] {
+        if !reload, let cached = node.children { return cached }
+        guard node.loading == nil else { return [] }
+        let generation = generation
+        let url = node.url
+        watch(url)
+        node.loading = Task { @MainActor [weak self, weak node] in
+            do {
+                let entries = try await Task.detached(priority: .utility) {
+                    let urls = try FileManager.default.contentsOfDirectory(at: url,
+                        includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles])
+                    return urls.map { url -> (URL, Bool) in
+                        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                        return (url, values?.isDirectory == true && values?.isSymbolicLink != true)
+                    }.sorted {
+                        if $0.1 != $1.1 { return $0.1 }
+                        return $0.0.lastPathComponent.localizedStandardCompare($1.0.lastPathComponent) == .orderedAscending
+                    }
+                }.value
+                guard !Task.isCancelled, let self, let node, self.generation == generation else { return }
+                node.loading = nil
+                let previous = Dictionary(uniqueKeysWithValues: (node.children ?? []).map { ($0.url.path, $0) })
+                node.children = entries.map { url, directory in
+                    if let existing = previous[url.standardizedFileURL.path], existing.directory == directory { return existing }
+                    return FileNode(url, directory: directory)
+                }
+                let retained = Set(entries.map { $0.0.standardizedFileURL.path })
+                for old in previous.values where !retained.contains(old.url.path) {
+                    cancelLoads(old)
+                    removeWatchers(under: old.url)
+                }
+                let wasSelecting = selecting
+                selecting = true
+                outline.reloadItem(node === root ? nil : node, reloadChildren: true)
+                restoreExpandedRows()
+                if let selectedURL { select(selectedURL) }
+                selecting = wasSelecting
+            } catch {
+                guard !Task.isCancelled, let self, let node, self.generation == generation else { return }
+                node.loading = nil
+                node.children = []
+                heading.toolTip = "Could not read \(url.path): \(error.localizedDescription)"
             }
-            node.children = nodes
-            watch(node.url)
-            return nodes
-        } catch {
-            heading.toolTip = error.localizedDescription
-            return []
         }
+        return []
     }
 
     private func watch(_ url: URL) {
@@ -91,6 +126,7 @@ final class FolderSidebar: NSViewController, NSOutlineViewDataSource, NSOutlineV
             eventMask: [.write, .delete, .rename], queue: .main)
         source.setEventHandler { [weak self] in
             guard let self else { return }
+            self.changedDirectories.insert(url.path)
             self.refreshWork?.cancel()
             let work = DispatchWorkItem { [weak self] in self?.refresh() }
             self.refreshWork = work
@@ -103,27 +139,40 @@ final class FolderSidebar: NSViewController, NSOutlineViewDataSource, NSOutlineV
 
     private func refresh() {
         guard let root else { return }
-        let expanded = (0..<outline.numberOfRows).compactMap { index -> String? in
-            guard let node = outline.item(atRow: index) as? FileNode, outline.isItemExpanded(node) else { return nil }
-            return node.url.path
+        let changed = changedDirectories
+        changedDirectories.removeAll()
+        func invalidate(_ node: FileNode) {
+            if changed.contains(node.url.path) {
+                node.loading?.cancel()
+                node.loading = nil
+                _ = children(node, reload: true)
+                node.children?.forEach(invalidate)
+            } else {
+                node.children?.forEach(invalidate)
+            }
         }
-        let selected = (outline.item(atRow: outline.selectedRow) as? FileNode)?.url
-        let retained = Set([root.url.path] + expanded)
-        for path in Array(watchers.keys) where !retained.contains(path) { watchers.removeValue(forKey: path)?.cancel() }
-        selecting = true
-        root.children = nil
-        outline.reloadData()
+        invalidate(root)
+    }
+
+    private func restoreExpandedRows() {
         var index = 0
         while index < outline.numberOfRows {
-            if let node = outline.item(atRow: index) as? FileNode, expanded.contains(node.url.path) { outline.expandItem(node) }
+            if let node = outline.item(atRow: index) as? FileNode, expandedPaths.contains(node.url.path) {
+                outline.expandItem(node)
+            }
             index += 1
         }
-        if let selected { select(selected) }
-        selecting = false
+    }
+
+    private func cancelLoads(_ node: FileNode) {
+        node.loading?.cancel()
+        node.loading = nil
+        node.children?.forEach(cancelLoads)
     }
 
     func select(_ url: URL) {
         let url = url.standardizedFileURL.resolvingSymlinksInPath()
+        selectedURL = url
         if let selected = outline.item(atRow: outline.selectedRow) as? FileNode, selected.url == url { return }
         let wasSelecting = selecting
         selecting = true
@@ -155,7 +204,13 @@ final class FolderSidebar: NSViewController, NSOutlineViewDataSource, NSOutlineV
     func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool { (item as? FileNode)?.directory ?? false }
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
         guard let node = item as? FileNode else { return nil }
+        let identifier = NSUserInterfaceItemIdentifier("FileCell")
+        if let cell = outlineView.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView {
+            configure(cell, for: node)
+            return cell
+        }
         let cell = NSTableCellView()
+        cell.identifier = identifier
         let icon = NSImageView(image: NSImage(systemSymbolName: node.directory ? "folder" : "doc.text", accessibilityDescription: nil)!)
         icon.contentTintColor = node.directory ? .controlAccentColor : .secondaryLabelColor
         let label = NSTextField(labelWithString: node.url.lastPathComponent)
@@ -170,21 +225,45 @@ final class FolderSidebar: NSViewController, NSOutlineViewDataSource, NSOutlineV
         ])
         cell.textField = label
         cell.imageView = icon
-        cell.toolTip = node.url.path
+        configure(cell, for: node)
         return cell
     }
+
+    private func configure(_ cell: NSTableCellView, for node: FileNode) {
+        cell.textField?.stringValue = node.url.lastPathComponent
+        cell.imageView?.image = NSImage(systemSymbolName: node.directory ? "folder" : "doc.text", accessibilityDescription: nil)
+        cell.imageView?.contentTintColor = node.directory ? .controlAccentColor : .secondaryLabelColor
+        cell.toolTip = node.url.path
+    }
+
     func outlineViewSelectionDidChange(_ notification: Notification) {
         guard !selecting, let node = outline.item(atRow: outline.selectedRow) as? FileNode, !node.directory else { return }
+        selectedURL = node.url
         openFile?(node.url)
+    }
+    func outlineViewItemDidExpand(_ notification: Notification) {
+        guard let node = notification.userInfo?["NSObject"] as? FileNode else { return }
+        expandedPaths.insert(node.url.path)
     }
     func outlineViewItemDidCollapse(_ notification: Notification) {
         guard let node = notification.userInfo?["NSObject"] as? FileNode else { return }
+        guard !selecting else { return }
+        expandedPaths = expandedPaths.filter { $0 != node.url.path && !$0.hasPrefix(node.url.path + "/") }
+        cancelLoads(node)
         node.children = nil
-        for path in Array(watchers.keys) where path == node.url.path || path.hasPrefix(node.url.path + "/") {
+        removeWatchers(under: node.url)
+    }
+
+    private func removeWatchers(under url: URL) {
+        for path in Array(watchers.keys) where path == url.path || path.hasPrefix(url.path + "/") {
             watchers.removeValue(forKey: path)?.cancel()
         }
     }
+
     func dispose() {
+        generation = UUID()
+        if let root { cancelLoads(root) }
+        changedDirectories.removeAll()
         refreshWork?.cancel(); refreshWork = nil
         watchers.values.forEach { $0.cancel() }; watchers.removeAll()
     }

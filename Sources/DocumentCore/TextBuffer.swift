@@ -10,8 +10,8 @@ public enum DocumentError: LocalizedError, Sendable {
         case .invalidChange: "The editor sent an invalid text change. Save again to synchronize the complete document."
         case .staleRevision: "The editor and document revisions differ. Save again to synchronize them."
         case .inaccessibleResource: "This resource is outside the open folder, or its URL is unsupported. Open its enclosing project folder to grant access."
-        case .notReady: "The editor is still loading. Please try again."
-        case .editorTimeout: "The editor stopped responding. Your synchronized text is retained. Use Save As to keep a copy, then reopen the document."
+        case .notReady: "Saving is paused until the editor is ready. If it is not responding, use Save Copy in the recovery bar or reload the editor."
+        case .editorTimeout: "The editor did not respond in time. If synchronization has stopped, use Save Copy in the recovery bar to preserve the acknowledged text before reloading."
         }
     }
 }

@@ -38,7 +38,7 @@ enum IntegrationTests {
         guard let window = controller.window else { throw Failure(message: "Missing window") }
         window.contentView?.layoutSubtreeIfNeeded()
         let editorFrame = controller.webView.convert(controller.webView.bounds, to: nil)
-        try require(editorFrame.width >= 900, "editor has at least 900 points of width beside the sidebar")
+        try require(editorFrame.width >= 400, "editor retains usable width beside the sidebar")
         if let container = controller.webView.superview {
             try require(abs(controller.webView.frame.minY - container.bounds.minY) < 1,
                         "editor fills the window to the bottom without a status bar")
@@ -68,7 +68,7 @@ enum IntegrationTests {
         if let content = window.contentView { try checkLabels(content) }
     }
 
-    static func checkSidebar(_ folder: URL) throws {
+    static func checkSidebar(_ folder: URL) async throws {
         let nested = folder.appendingPathComponent("build/nested")
         try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
         for name in ["paper.md", "image.png", "data.bin", ".hidden"] {
@@ -94,6 +94,11 @@ enum IntegrationTests {
             return view.subviews.compactMap(findOutline).first
         }
         guard let outline = findOutline(sidebar.view) else { throw Failure(message: "Missing sidebar outline") }
+        try await waitUntil {
+            guard outline.selectedRow >= 0, let item = outline.item(atRow: outline.selectedRow),
+                  let cell = sidebar.outlineView(outline, viewFor: outline.outlineTableColumn, item: item) as? NSTableCellView else { return false }
+            return cell.toolTip == nested.appendingPathComponent("paper.md").path
+        }
         let names = (0..<outline.numberOfRows).compactMap { row -> String? in
             guard let item = outline.item(atRow: row),
                   let cell = sidebar.outlineView(outline, viewFor: outline.outlineTableColumn, item: item) as? NSTableCellView else { return nil }
@@ -109,6 +114,28 @@ enum IntegrationTests {
         try require(opened?.lastPathComponent == "data.bin", "sidebar forwards non-Markdown files for text validation")
         outline.selectRowIndexes(IndexSet(integer: names.firstIndex(of: "paper.md")!), byExtendingSelection: false)
         try require(opened?.lastPathComponent == "paper.md", "nested Markdown files open from the sidebar")
+        let originalPaper = outline.item(atRow: outline.selectedRow) as AnyObject?
+        let added = nested.appendingPathComponent("added.txt")
+        try Data("New".utf8).write(to: added)
+        func rowForPath(_ path: String) -> Int? {
+            (0..<outline.numberOfRows).first { row in
+                guard let item = outline.item(atRow: row),
+                      let cell = sidebar.outlineView(outline, viewFor: outline.outlineTableColumn, item: item) as? NSTableCellView else { return false }
+                return cell.toolTip == path
+            }
+        }
+        try await waitUntil { rowForPath(added.path) != nil }
+        try require(outline.item(atRow: outline.selectedRow) as AnyObject? === originalPaper,
+                    "directory refresh preserves unchanged nodes and selection")
+        try FileManager.default.removeItem(at: added)
+        try await waitUntil { rowForPath(added.path) == nil }
+        try require(true, "asynchronous directory refresh removes deleted entries")
+        let expanded = sidebar.expandedFolders
+        sidebar.setFolder(folder)
+        sidebar.restoreExpandedFolders(expanded)
+        sidebar.select(nested.appendingPathComponent("paper.md"))
+        try await waitUntil { rowForPath(nested.appendingPathComponent("paper.md").path) != nil }
+        try require(sidebar.expandedFolders == expanded, "sidebar restores expanded folders after asynchronous loading")
     }
 
     @discardableResult
@@ -151,6 +178,11 @@ enum IntegrationTests {
         try require(bodyHit === controller.webView || bodyHit?.isDescendant(of: controller.webView) == true,
                     "document body keeps its own mouse interactions")
         try await checkWindowDrag()
+        // The drag fixture temporarily owns the key window. Restore activity
+        // before sampling a material whose appearance follows window activity.
+        controller.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        try await waitUntil { controller.window?.isKeyWindow == true }
         // Color the live document to make an opaque toolbar unmistakable in
         // the visual artifacts. No reflection or duplicate content is created.
         var samples: [NSColor] = []
@@ -504,14 +536,22 @@ enum IntegrationTests {
                 document.close()
                 exit(0)
             }
-            try checkSidebar(folder)
+            try await checkSidebar(folder)
             try await checkLayout(controller)
             try await checkNativeTyping(controller)
             try await checkSaveAndClose(app: app, folder: folder)
             controller.showWindow(nil)
             try await captureWindow(controller, name: "native-toolbar")
-            try await checkToolbar(controller)
+            // A compositor-only regression must not prevent persistence and
+            // resource tests from running. It still fails the suite at the end.
+            var visualFailure: Error?
+            do { try await checkToolbar(controller) }
+            catch { visualFailure = error; print("VISUAL CHECK FAILED: \(error)") }
             try await checkSidebarMenu(controller)
+            try await checkNarrowLayout(controller)
+            try await checkRendererSafety(app: app, folder: folder)
+            try await checkWorkspaceAdoption(app: app, folder: folder)
+            try await checkSessionRestoration(app: app, folder: folder)
             let inspected = try await controller.call("return window.coflat.inspect()") as? [String: Any]
             try require(inspected?["source"] as? String == document.mirror.buffer.text, "bundled editor mounts the native document")
             try require(inspected?["cstText"] as? String == document.mirror.buffer.text, "CST text matches native mirror")
@@ -730,6 +770,7 @@ enum IntegrationTests {
                 try await waitUntil { weakDocument == nil && weakController == nil }
             }
             try require(true, "repeated close releases native documents and WebKit controllers")
+            if let visualFailure { throw visualFailure }
             print("INTEGRATION TESTS PASSED")
             exit(0)
         } catch {

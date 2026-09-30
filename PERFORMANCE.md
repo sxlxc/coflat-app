@@ -22,6 +22,12 @@ The editing test alternates insertion/deletion in the existing Coflat editing su
 
 The host does not modify the CST, add a second parser, or defer publication of source changes to conceal editor cost. Further editor/parser optimization needs a separate investigation in Coflat and its authoritative CST implementation. The native persistence bridge already sends incremental changes, retains UTF-16 newline offsets, compares exact source bytes using contiguous buffers, and writes immutable save snapshots off the main thread.
 
+## Host review follow-up (2026-09-30)
+
+The host now uses revision-only save barriers rather than returning the full source on every flush. Recovery encoding runs off the main actor with one coalesced pending checkpoint. Sidebar enumeration and sorting run off the main actor, preserve unchanged nodes, and refresh only affected directories.
+
+A subsequent full debug-native/production-JavaScript integration run passed, measuring 868 ms readiness for the 750,043-byte fixture, 166/155 ms dispatch p95 near the beginning/end, and 2.74 ms native change p95. These single-run observations are not evidence of an editor-latency improvement; the upstream editor/parser remains the dominant cost. Launch and memory figures above have not been remeasured. In particular, memory per tab and the effects of separate nonpersistent WebKit data stores still need profiling before changing process-sharing behavior.
+
 ## Reproduce
 
 ```sh

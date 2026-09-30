@@ -24,11 +24,12 @@ declare global {
     coflat: {
       initialize(document: InitialDocument): void;
       snapshot(hold?: boolean): Promise<{ session: string; revision: number; source: string; position: number }>;
+      barrier(hold?: boolean): Promise<{ session: string; revision: number; position: number }>;
       release(): void;
       command(command: string): boolean;
       appearance(dark: boolean): void;
       setTopInset(inset: number): void;
-      notice(message: string): void;
+      notice(message: string, category?: string): void;
       inspect(): Record<string, unknown>;
       insert(text: string, position?: number): void;
       measure(position: number): Promise<Record<string, unknown>>;
@@ -52,9 +53,29 @@ let topInset = 0;
 let contentTopPadding = 0;
 const post = (message: NativeMessage): Promise<unknown> => window.webkit.messageHandlers.coflat.postMessage(message);
 
-function showNotice(message: string): void {
-  notification.textContent = message;
-  notification.hidden = message.length === 0;
+const notices = new Map<string, string>();
+function showNotice(message: string, category = "general"): void {
+  if (message) notices.set(category, message);
+  else notices.delete(category);
+  notification.replaceChildren();
+  for (const [key, text] of notices) {
+    const row = document.createElement("div");
+    row.className = "notice-row";
+    const label = document.createElement("span");
+    label.textContent = text;
+    row.append(label);
+    // Synchronization and conflict warnings remain visible until resolved.
+    if (!["synchronization", "conflict", "recovery"].includes(key)) {
+      const dismiss = document.createElement("button");
+      dismiss.type = "button";
+      dismiss.textContent = "×";
+      dismiss.setAttribute("aria-label", "Dismiss notification");
+      dismiss.addEventListener("click", () => showNotice("", key));
+      row.append(dismiss);
+    }
+    notification.append(row);
+  }
+  notification.hidden = notices.size === 0;
 }
 
 function appearance(dark: boolean): void {
@@ -91,6 +112,7 @@ function initialize(initial: InitialDocument): void {
   clearTimeout(statusTimer);
   editor?.unmount();
   appearance(initial.dark);
+  notices.clear();
   showNotice("");
   bibliographyStatus = null;
   diagnostics = initial.diagnostics === true;
@@ -104,7 +126,7 @@ function initialize(initial: InitialDocument): void {
       edits.push({ from, to, insert: inserted.toString() });
     });
     void current.change(edits).catch((error: unknown) => {
-      if (bridge === current) showNotice(`Changes are held in the editor. Save to retry synchronization. ${String(error)}`);
+      if (bridge === current) showNotice(`Changes are held in the editor. Save to retry synchronization. ${String(error)}`, "synchronization");
     });
     status();
     if (initial.diagnostics) {
@@ -152,7 +174,7 @@ function initialize(initial: InitialDocument): void {
   status();
 }
 
-async function snapshot(hold = false): Promise<{ session: string; revision: number; source: string; position: number }> {
+async function barrier(hold = false): Promise<{ session: string; revision: number; position: number }> {
   if (!bridge || !editor || !view) throw new Error("Editor is still loading");
   const current = bridge;
   if (view.composing) {
@@ -170,12 +192,18 @@ async function snapshot(hold = false): Promise<{ session: string; revision: numb
       await current.flush();
     } catch {
       await current.resynchronize(editor.getDoc());
-      showNotice("");
+      showNotice("", "synchronization");
     }
     if (bridge !== current) throw new Error("Document was reloaded during save");
     if (revision === current.revision) break;
   }
-  return { session: current.session, revision: current.revision, source: editor.getDoc(), position: view.state.selection.main.head };
+  return { session: current.session, revision: current.revision, position: view.state.selection.main.head };
+}
+
+async function snapshot(hold = false): Promise<{ session: string; revision: number; source: string; position: number }> {
+  const result = await barrier(hold);
+  if (!editor) throw new Error("Editor is still loading");
+  return { ...result, source: editor.getDoc() };
 }
 
 function command(name: string): boolean {
@@ -198,7 +226,7 @@ function command(name: string): boolean {
 }
 
 window.coflat = {
-  initialize, snapshot, command, appearance, setTopInset, notice: showNotice,
+  initialize, snapshot, barrier, command, appearance, setTopInset, notice: showNotice,
   release() { root.inert = false; },
   insert(text, position) { editor?.insertText(text, position === undefined ? {} : { position }); },
   async measure(position) {

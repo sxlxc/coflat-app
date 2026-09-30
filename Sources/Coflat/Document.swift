@@ -22,6 +22,8 @@ final class MarkdownDocument: NSDocument {
     var position = 0
     var editorController: EditorWindowController?
     private var recoveryTimer: Timer?
+    private var checkpointTask: Task<Void, Never>?
+    private var pendingCheckpoint: RecoverySnapshot?
     private var saving = false
     private var saveWaiters: [CheckedContinuation<Void, Never>] = []
     private var preparedAutosave: SaveSnapshot?
@@ -105,18 +107,58 @@ final class MarkdownDocument: NSDocument {
     func checkpoint() {
         guard !closed else { return }
         guard (NSApp.delegate as? AppDelegate)?.testing != true else { return }
-        let record = recoveryRecord()
-        Task { @MainActor [weak self] in
-            do { try await RecoveryVault.shared.write(record) }
-            catch { self?.editorController?.notice("Recovery backup could not be written: \(error.localizedDescription)") }
+        pendingCheckpoint = recoverySnapshot()
+        if checkpointTask == nil {
+            checkpointTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                // Keep at most one queued snapshot while storage is busy.
+                while let snapshot = pendingCheckpoint, !closed {
+                    pendingCheckpoint = nil
+                    do {
+                        try await RecoveryVault.shared.write(snapshot)
+                        editorController?.notice("", category: "recovery")
+                    } catch {
+                        editorController?.notice("Recovery backup could not be written: \(error.localizedDescription)", category: "recovery")
+                    }
+                }
+                checkpointTask = nil
+            }
         }
         (NSApp.delegate as? AppDelegate)?.rememberSession()
     }
 
-    func recoveryRecord() -> RecoveryRecord {
+    func recoverySnapshot() -> RecoverySnapshot {
         let snapshot = storage.withLock { $0 }
-        return RecoveryRecord(id: recoveryID, file: fileURL?.path, workspace: workspace?.path,
-                              source: snapshot.mirror.buffer.data(), baseline: snapshot.saved, position: position, fileType: fileType)
+        return RecoverySnapshot(id: recoveryID, file: fileURL?.path, workspace: workspace?.path,
+                                buffer: snapshot.mirror.buffer, baseline: snapshot.saved, position: position, fileType: fileType)
+    }
+
+    func recoveryRecord() -> RecoveryRecord { recoverySnapshot().record() }
+
+    /// Recovery copies never change the document URL, baseline, or edited state.
+    /// This is deliberately separate from Save/Save As and NSDocument autosave.
+    @objc func saveSynchronizedCopy(_ sender: Any?) {
+        guard let window = editorController?.window else { return }
+        let panel = NSSavePanel()
+        panel.title = "Save Synchronized Copy"
+        panel.message = "This copy may not include edits that have not reached the native document. The original document will remain unchanged."
+        panel.nameFieldStringValue = "Recovered-" + (fileURL?.lastPathComponent ?? "Untitled.md")
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let self, let url = panel.url else { return }
+            Task { @MainActor in
+                do { try await self.writeSynchronizedCopy(to: url) }
+                catch { self.presentError(error) }
+            }
+        }
+    }
+
+    func writeSynchronizedCopy(to url: URL) async throws {
+        if let original = fileURL,
+           original.standardizedFileURL.resolvingSymlinksInPath() == url.standardizedFileURL.resolvingSymlinksInPath() {
+            throw NSError(domain: "Coflat.Recovery", code: 2, userInfo: [NSLocalizedDescriptionKey: "Choose a different location for the synchronized copy. The original file cannot be replaced while the editor is unavailable."])
+        }
+        let buffer = storage.withLock { $0.mirror.buffer }
+        try await Task.detached(priority: .userInitiated) { try buffer.data().write(to: url, options: .atomic) }.value
     }
 
     /// Every save path, including AppKit autosave, waits for the WebKit revision barrier.
@@ -176,10 +218,11 @@ final class MarkdownDocument: NSDocument {
     }
 
     private func prepareSave(to url: URL?, operation: NSDocument.SaveOperationType) async throws -> SaveSnapshot {
-        if let controller = editorController, controller.isReady { try await controller.flush() }
-        else if editorController?.recovering != true { throw DocumentError.notReady }
+        guard let controller = editorController, controller.isReady else { throw DocumentError.notReady }
         if let url { try await checkExternalChangesBeforeSaving(to: url, operation: operation) }
-        if let controller = editorController, controller.isReady { try await controller.flush() }
+        // Flush after any conflict sheet, immediately before capturing the buffer.
+        // No normal save path may fall back to an unverified native snapshot.
+        try await controller.flush()
         let buffer = storage.withLock { $0.mirror.buffer }
         let data = await Task.detached(priority: .userInitiated) { buffer.data() }.value
         return SaveSnapshot(text: buffer.text, data: data)
@@ -196,6 +239,7 @@ final class MarkdownDocument: NSDocument {
                 let clean = self.storage.withLock { sameSource($0.mirror.buffer.text, snapshot.text) }
                 if !clean { self.updateChangeCount(.changeDone) }
                 self.editorController?.updateStatus()
+                self.editorController?.notice("", category: "conflict")
                 self.checkpoint()
             }
             completionHandler(error)
@@ -215,11 +259,23 @@ final class MarkdownDocument: NSDocument {
         }
         Task { @MainActor in
             do {
-                if let controller = editorController, controller.isReady { try await controller.flush() }
+                guard let controller = editorController else { throw DocumentError.notReady }
+                if controller.isReady {
+                    try await controller.flush()
+                } else {
+                    guard let window = controller.window else { throw DocumentError.notReady }
+                    let alert = NSAlert()
+                    alert.messageText = "Close without synchronizing the editor?"
+                    alert.informativeText = "Unsaved edits will be discarded. Cancel and use Save Copy in the recovery bar to preserve the latest acknowledged text first."
+                    alert.addButton(withTitle: "Cancel")
+                    alert.addButton(withTitle: "Discard and Close")
+                    guard await alert.beginSheetModal(for: window) == .alertSecondButtonReturn else { throw CocoaError(.userCancelled) }
+                    updateChangeCount(.changeCleared)
+                }
                 checkpoint()
                 super.canClose(withDelegate: delegate, shouldClose: shouldCloseSelector, contextInfo: contextInfo)
             } catch {
-                presentError(error)
+                if (error as? CocoaError)?.code != .userCancelled { presentError(error) }
                 // NSDocumentController must receive a refusal, including during deferred quit.
                 if let selector = shouldCloseSelector, let target = delegate as? NSObject,
                    target.responds(to: selector), let implementation = target.method(for: selector) {
@@ -241,6 +297,7 @@ final class MarkdownDocument: NSDocument {
         closed = true
         recoveryTimer?.invalidate()
         recoveryTimer = nil
+        pendingCheckpoint = nil
         externalRefresh?.cancel()
         fileWatchers.forEach { $0.cancel() }; fileWatchers.removeAll()
         editorController?.dispose()
@@ -278,7 +335,7 @@ final class MarkdownDocument: NSDocument {
             try await controller.flush(hold: true)
             if isDocumentEdited {
                 controller.releaseInput()
-                controller.notice("This file changed outside Coflat. Save to resolve the conflict, or Revert to load the disk version.")
+                controller.notice("This file changed outside Coflat. Save to resolve the conflict, or Revert to load the disk version.", category: "conflict")
                 return
             }
             try read(from: data, ofType: fileType ?? "net.daringfireball.markdown")
@@ -288,7 +345,7 @@ final class MarkdownDocument: NSDocument {
             watchFile()
         } catch {
             controller.releaseInput()
-            if !Task.isCancelled { controller.notice("The file could not be refreshed: \(error.localizedDescription)") }
+            if !Task.isCancelled { controller.notice("The file could not be refreshed: \(error.localizedDescription)", category: "conflict") }
         }
     }
 
@@ -300,7 +357,7 @@ final class MarkdownDocument: NSDocument {
         let baseline = storage.withLock { $0.saved }
         guard data != baseline else { return }
         if operation == .autosaveInPlaceOperation || operation == .autosaveElsewhereOperation {
-            editorController?.notice("Autosave paused: this file changed outside Coflat. Save to resolve the conflict.")
+            editorController?.notice("Autosave paused: this file changed outside Coflat. Save to resolve the conflict.", category: "conflict")
             throw CocoaError(.userCancelled)
         }
         let alert = NSAlert()
@@ -313,60 +370,5 @@ final class MarkdownDocument: NSDocument {
         guard response == .alertSecondButtonReturn else { throw CocoaError(.userCancelled) }
         storage.withLock { $0.saved = data ?? Data(); $0.savedText = (try? TextBuffer(data: data ?? Data()).text) ?? "" }
         fileModificationDate = (try? FileManager.default.attributesOfItem(atPath: target.path)[.modificationDate]) as? Date
-    }
-}
-
-struct RecoveryRecord: Codable, Sendable {
-    let id: String
-    let file: String?
-    let workspace: String?
-    let source: Data
-    let baseline: Data
-    let position: Int
-    var fileType: String? = nil
-}
-
-actor RecoveryVault {
-    static let shared = RecoveryVault()
-    static var directory: URL {
-        #if DEBUG
-        if let path = ProcessInfo.processInfo.environment["COFLAT_TEST_RECOVERY_DIR"] { return URL(fileURLWithPath: path) }
-        #endif
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("Coflat/Recovery", isDirectory: true)
-    }
-    private var removed: Set<String> = []
-
-    func write(_ record: RecoveryRecord) throws {
-        guard !removed.contains(record.id) else { return }
-        guard UUID(uuidString: record.id) != nil else { throw DocumentError.invalidChange }
-        try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
-        try JSONEncoder().encode(record).write(to: Self.directory.appendingPathComponent(record.id + ".json"), options: .atomic)
-    }
-
-    func remove(_ id: String) {
-        guard UUID(uuidString: id) != nil else { return }
-        removed.insert(id)
-        let file = Self.directory.appendingPathComponent(id + ".json")
-        if FileManager.default.fileExists(atPath: file.path) {
-            do { try FileManager.default.removeItem(at: file) }
-            catch { NSLog("Coflat recovery cleanup failed: %@", error.localizedDescription) }
-        }
-    }
-
-    static func records() -> (records: [RecoveryRecord], errors: [Error]) {
-        guard FileManager.default.fileExists(atPath: directory.path) else { return ([], []) }
-        var records: [RecoveryRecord] = []
-        var errors: [Error] = []
-        do {
-            for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) where file.pathExtension == "json" {
-                do {
-                    let record = try JSONDecoder().decode(RecoveryRecord.self, from: Data(contentsOf: file))
-                    guard UUID(uuidString: record.id) != nil, file.deletingPathExtension().lastPathComponent == record.id else { throw DocumentError.invalidChange }
-                    records.append(record)
-                } catch { errors.append(error) }
-            }
-        } catch { errors.append(error) }
-        return (records, errors)
     }
 }

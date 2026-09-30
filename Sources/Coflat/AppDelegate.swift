@@ -11,12 +11,6 @@ final class DocumentController: NSDocumentController {
     }
 }
 
-struct SessionEntry: Codable {
-    let file: String
-    let workspace: String?
-    let position: Int
-}
-
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     let documents = DocumentController()
@@ -71,12 +65,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @discardableResult
     func load(_ url: URL, workspace: URL?, alongside: NSWindow?, position: Int = 0) async -> MarkdownDocument? {
         let canonical = url.standardizedFileURL.resolvingSymlinksInPath()
+        let workspace = workspace?.standardizedFileURL.resolvingSymlinksInPath()
         do {
             let (opened, alreadyOpen) = try await documents.openDocument(withContentsOf: canonical, display: false)
             guard let document = opened as? MarkdownDocument else { return nil }
             if !alreadyOpen {
                 document.workspace = workspace
                 document.position = position
+            }
+            if alreadyOpen, let workspace, document.workspace != workspace,
+               let controller = document.editorController {
+                do { try await controller.flush(hold: true) }
+                catch { controller.releaseInput(); throw error }
+                controller.setWorkspace(workspace)
             }
             if document.windowControllers.isEmpty { document.makeWindowControllers() }
             if !alreadyOpen, let alongside, let window = document.editorController?.window {
@@ -124,7 +125,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @discardableResult
     func openWorkspace(_ url: URL) -> EditorWindowController {
         let folder = url.standardizedFileURL.resolvingSymlinksInPath()
-        if let existing = workspaceWindows.first(where: { $0.workspace == folder }) {
+        let documentWindows = documents.documents.compactMap { ($0 as? MarkdownDocument)?.editorController }
+        if let existing = (documentWindows + workspaceWindows).first(where: { $0.workspace == folder }) {
             existing.showWindow(nil)
             return existing
         }
@@ -141,6 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func workspaceDidClose(_ controller: EditorWindowController) {
         workspaceWindows.removeAll { $0 === controller }
+        rememberSession()
     }
 
     func application(_ sender: NSApplication, openFiles filenames: [String]) {
@@ -196,16 +199,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func rememberSession(force: Bool = false) {
         guard !testing, !restoring, !terminating || force else { return }
-        let entries = documents.documents.compactMap { document -> SessionEntry? in
-            guard let document = document as? MarkdownDocument, let file = document.fileURL else { return nil }
-            return SessionEntry(file: file.path, workspace: document.workspace?.path, position: document.position)
+        SessionStore.save(captureSession())
+    }
+
+    func captureSession() -> [WindowSession] {
+        let controllers = documents.documents.compactMap { ($0 as? MarkdownDocument)?.editorController } + workspaceWindows
+        var seen: Set<ObjectIdentifier> = []
+        let sessions = controllers.compactMap { controller -> WindowSession? in
+            guard let window = controller.window, !seen.contains(ObjectIdentifier(window)) else { return nil }
+            let tabs = window.tabGroup?.windows ?? [window]
+            tabs.forEach { seen.insert(ObjectIdentifier($0)) }
+            let selected = (window.tabGroup?.selectedWindow?.windowController as? EditorWindowController) ?? controller
+            let entries = tabs.compactMap { tab -> SessionEntry? in
+                guard let document = (tab.windowController as? EditorWindowController)?.markdown, let file = document.fileURL else { return nil }
+                return SessionEntry(file: file.path, workspace: document.workspace?.path, position: document.position)
+            }
+            guard !entries.isEmpty || controller.markdown == nil else { return nil }
+            return WindowSession(documents: entries, workspace: controller.workspace?.path,
+                                 selectedFile: selected.markdown?.fileURL?.path, frame: NSStringFromRect(window.frame),
+                                 sidebarVisible: selected.sidebarVisible, expandedFolders: selected.expandedFolders)
         }
-        if let data = try? JSONEncoder().encode(entries) { UserDefaults.standard.set(data, forKey: "openDocuments") }
+        return sessions
+    }
+
+    func restoreWindows(_ sessions: [WindowSession]) async {
+        let automaticTabbing = NSWindow.allowsAutomaticWindowTabbing
+        NSWindow.allowsAutomaticWindowTabbing = false
+        defer { NSWindow.allowsAutomaticWindowTabbing = automaticTabbing }
+        for session in sessions {
+            if session.documents.isEmpty, let path = session.workspace,
+               FileManager.default.fileExists(atPath: path) {
+                openWorkspace(URL(fileURLWithPath: path)).restoreLayout(session)
+                continue
+            }
+            var previous: NSWindow?
+            var active: EditorWindowController?
+            for entry in session.documents where FileManager.default.fileExists(atPath: entry.file) {
+                let document = await load(URL(fileURLWithPath: entry.file), workspace: entry.workspace.map { URL(fileURLWithPath: $0) }, alongside: previous, position: entry.position)
+                guard let controller = document?.editorController, let window = controller.window else { continue }
+                // Recovered documents may already be open in a different group.
+                if let previous, previous !== window {
+                    if previous.tabGroup !== window.tabGroup { previous.addTabbedWindow(window, ordered: .above) }
+                } else if window.tabGroup?.windows.count ?? 0 > 1 {
+                    window.moveTabToNewWindow(nil)
+                }
+                controller.restoreLayout(session)
+                previous = window
+                if entry.file == session.selectedFile { active = controller }
+            }
+            active?.showWindow(nil)
+        }
     }
 
     func restoreSession() async {
         restoring = true
-        defer { restoring = false; rememberSession() }
+        let automaticTabbing = NSWindow.allowsAutomaticWindowTabbing
+        NSWindow.allowsAutomaticWindowTabbing = false
+        defer { NSWindow.allowsAutomaticWindowTabbing = automaticTabbing; restoring = false; rememberSession() }
         var restored: Set<String> = []
         var groups: [String: NSWindow] = [:]
         let recovery = RecoveryVault.records()
@@ -246,7 +296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                             document?.editorController?.notice("Recovered edits opened as a new document because the original file changed or moved. Save As to keep both versions.")
                         }
                     }
-                    try await RecoveryVault.shared.write(document.recoveryRecord())
+                    try await RecoveryVault.shared.write(document.recoverySnapshot())
                 } catch {
                     removeOldRecord = false
                     NSApp.presentError(error)
@@ -254,14 +304,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             }
             if removeOldRecord { await RecoveryVault.shared.remove(record.id) }
         }
-        if let data = UserDefaults.standard.data(forKey: "openDocuments"), let entries = try? JSONDecoder().decode([SessionEntry].self, from: data) {
-            for entry in entries where !restored.contains(entry.file) && FileManager.default.fileExists(atPath: entry.file) {
+        if !testing, let sessions = SessionStore.load() {
+            await restoreWindows(sessions)
+        } else if !testing {
+            for entry in SessionStore.legacyDocuments() where !restored.contains(entry.file) && FileManager.default.fileExists(atPath: entry.file) {
                 let group = entry.workspace ?? "documents"
                 let document = await load(URL(fileURLWithPath: entry.file), workspace: entry.workspace.map { URL(fileURLWithPath: $0) }, alongside: groups[group], position: entry.position)
                 groups[group] = document?.editorController?.window
             }
         }
-        if documents.documents.isEmpty { newDocument(nil) }
+        if documents.documents.isEmpty && workspaceWindows.isEmpty { newDocument(nil) }
         if let error = recovery.errors.first, !testing {
             NSApp.presentError(NSError(domain: "Coflat.Recovery", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "Some recovery drafts could not be read.",

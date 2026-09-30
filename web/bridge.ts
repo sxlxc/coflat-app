@@ -4,11 +4,16 @@ export interface TextEdit {
   readonly insert: string;
 }
 
-export interface NativeMessage {
-  readonly type: string;
-  readonly session: string;
-  readonly [key: string]: unknown;
-}
+type MessagePayload =
+  | { readonly type: "ready" | "initialized" }
+  | { readonly type: "change"; readonly baseRevision: number; readonly revision: number; readonly changes: readonly TextEdit[] }
+  | { readonly type: "resynchronize"; readonly revision: number; readonly source: string }
+  | { readonly type: "status"; readonly position: number; readonly line: number; readonly canUndo: boolean; readonly canRedo: boolean }
+  | { readonly type: "textResource" | "imageResource"; readonly path: string }
+  | { readonly type: "openLink"; readonly url: string }
+  | { readonly type: "bibliography"; readonly status: unknown };
+
+export type NativeMessage = MessagePayload & { readonly session: string };
 
 /** Serialize source edits and resynchronization, and make a save barrier explicit. */
 export class Bridge {
@@ -23,7 +28,7 @@ export class Bridge {
 
   change(changes: readonly TextEdit[]): Promise<unknown> {
     const baseRevision = this.revision++;
-    const message = { type: "change", session: this.session, baseRevision, revision: this.revision, changes };
+    const message: NativeMessage = { type: "change", session: this.session, baseRevision, revision: this.revision, changes };
     const result = this.pending.then(() => {
       if (this.failure) throw this.failure;
       return this.send(message);
