@@ -57,7 +57,7 @@ python3 scripts/measure-launch.py # Ten fresh-process launch and memory samples
 
 Native tests use Swift Testing and SwiftPM's default build system without an Xcode project. Test-only entrypoints are excluded from release builds.
 
-Integration fixtures exercise blank folder workspaces, native toolbar/tab layout, titlebar drag handling, actual bundle loading, CST/source agreement, Unicode, undo/redo, CRLF saving, tabs, renderer recovery, external edits/conflicts, Save As, local bibliography/images, search, a roughly 700 KB paper, and release of closed window controllers. They write compositor screenshots of the app's own windows under `build/test-results`, verify Liquid Glass responds to underlying content, and report measured typing/bridge times. Recovery storage and preferences are isolated from the production app, and AppKit window restoration is disabled for tests.
+Integration fixtures exercise blank folder workspaces, native toolbar/tab layout, titlebar drag handling, actual bundle loading, CST/source agreement, Unicode, undo/redo, CRLF saving, tabs, renderer recovery, external edits/conflicts, Save As, local bibliography/images, search, a roughly 700 KB paper, and release of closed window controllers. They write compositor screenshots of the app's own windows under `build/test-results`, verify the native titlebar blur responds to underlying content, and report measured typing/bridge times. Recovery storage and preferences are isolated from the production app, and AppKit window restoration is disabled for tests.
 
 See [PERFORMANCE.md](PERFORMANCE.md) for measured results and unmet performance targets. Enable Safari inspection in a debug build with `COFLAT_INSPECTOR=1`; it is disabled by default and unavailable in release builds.
 

@@ -48,6 +48,14 @@ enum IntegrationTests {
         try await waitForScript(controller, "parseFloat(document.querySelector('#editor').style.getPropertyValue('--toolbar-inset')) >= \(inset - 1)")
         try await waitForScript(controller, "parseFloat(getComputedStyle(document.querySelector('.cm-content')).paddingTop) >= \(inset)")
         try require(true, "initial document text clears the toolbar and native tab bar")
+        try await waitForScript(controller, """
+            (() => {
+                const scroller = document.querySelector('.cm-scroller');
+                const track = getComputedStyle(scroller, '::-webkit-scrollbar-track');
+                return scroller.getBoundingClientRect().top + parseFloat(track.marginTop) >= \(inset - 1);
+            })()
+            """)
+        try require(true, "vertical scrollbar track starts below the toolbar and native tab bar")
         func checkLabels(_ view: NSView) throws {
             if let label = view as? NSTextField, let button = window.standardWindowButton(.closeButton) {
                 let labelFrame = label.convert(label.bounds, to: nil)
@@ -106,7 +114,7 @@ enum IntegrationTests {
     @discardableResult
     static func captureWindow(_ controller: EditorWindowController, name: String) async throws -> NSBitmapImageRep? {
         guard let window = controller.window else { return nil }
-        // cacheDisplay omits compositor-rendered Liquid Glass. Capture only our
+        // cacheDisplay omits compositor-rendered backdrop effects. Capture only our
         // own process's window; this API does not request screen-recording access.
         let content = try await SCShareableContent.currentProcess
         guard let captured = content.windows.first(where: { $0.windowID == CGWindowID(window.windowNumber) }) else {
@@ -129,11 +137,14 @@ enum IntegrationTests {
 
     static func checkToolbar(_ controller: EditorWindowController) async throws {
         guard let container = controller.webView.superview,
-              let background = container.subviews.compactMap({ $0 as? NSGlassEffectView }).first else {
-            throw Failure(message: "Missing native Liquid Glass toolbar")
+              let background = container.subviews.compactMap({ $0 as? NSVisualEffectView }).first else {
+            throw Failure(message: "Missing native blurred toolbar")
         }
-        try require(background.style == .regular && background.alphaValue == 1,
-                    "toolbar uses the native regular Liquid Glass material")
+        try require(background.material == .titlebar && background.blendingMode == .withinWindow
+                    && background.state == .followsWindowActiveState && background.alphaValue == 1,
+                    "toolbar uses the native titlebar blur and follows window activity")
+        try require(!container.subviews.contains { $0 is NSGlassEffectView },
+                    "toolbar has no refractive Liquid Glass overlay")
         try checkToolbarDragRegions(controller)
         let bodyPoint = NSPoint(x: container.bounds.midX, y: container.bounds.midY)
         let bodyHit = container.hitTest(bodyPoint)
@@ -330,12 +341,12 @@ enum IntegrationTests {
     static func checkToolbarDragRegions(_ controller: EditorWindowController) throws {
         guard let window = controller.window as? DocumentWindow, let frame = window.contentView?.superview,
               let container = controller.webView.superview,
-              let glass = container.subviews.compactMap({ $0 as? NSGlassEffectView }).first else {
+              let background = container.subviews.compactMap({ $0 as? NSVisualEffectView }).first else {
             throw Failure(message: "Missing toolbar drag region")
         }
-        let bar = glass.convert(glass.bounds, to: frame)
+        let bar = background.convert(background.bounds, to: frame)
         // Hit-test from the window frame, not the content container: native
-        // toolbar/title views cover the glass and handle most real clicks.
+        // toolbar/title views cover the backdrop and handle most real clicks.
         for x in [bar.minX + 30, bar.midX, bar.maxX - 30] {
             for fraction in [0.15, 0.5, 0.85] {
                 let point = NSPoint(x: x, y: bar.minY + bar.height * fraction)

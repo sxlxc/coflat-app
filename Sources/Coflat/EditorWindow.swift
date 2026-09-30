@@ -121,12 +121,13 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
             self.topInset = inset
             self.updateTopInset()
         }
-        // Use AppKit's Liquid Glass over the actual scrolling document. AppKit
-        // owns its optical treatment, appearance, and accessibility adaptation.
-        let background = NSGlassEffectView()
-        background.style = .regular
-        background.cornerRadius = 0
-        background.contentView = NSView()
+        // Use the native titlebar blur over the scrolling document, without
+        // Liquid Glass refraction. Let AppKit handle appearance, window activity,
+        // and Reduce Transparency rather than adjusting the material's opacity.
+        let background = NSVisualEffectView()
+        background.material = .titlebar
+        background.blendingMode = .withinWindow
+        background.state = .followsWindowActiveState
         (window as? DocumentWindow)?.toolbarDragRegion = background
         background.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(background)
