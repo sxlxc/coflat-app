@@ -8,6 +8,13 @@ class DocumentWindow: NSWindow {
         guard event.type == .leftMouseDown, event.clickCount == 1, isMovable,
               let region = toolbarDragRegion, let frame = contentView?.superview else { return false }
         let band = region.convert(region.bounds, to: nil)
+        // Leave a conservative strip around the frame to AppKit's resize
+        // handling, including the top corners. Full-size content extends into
+        // this strip, so testing the toolbar band alone also captures resizing.
+        if styleMask.contains(.resizable), !styleMask.contains(.fullScreen) {
+            let interior = NSRect(origin: .zero, size: self.frame.size).insetBy(dx: 8, dy: 8)
+            guard interior.contains(event.locationInWindow) else { return false }
+        }
         // The sidebar shares the same toolbar band as the editor.
         guard event.locationInWindow.y >= band.minY, event.locationInWindow.y <= band.maxY else { return false }
         // Native document tabs are a titlebar accessory whose background also
@@ -30,13 +37,22 @@ class DocumentWindow: NSWindow {
     }
 
     override func sendEvent(_ event: NSEvent) {
-        // Intercept before AppKit's toolbar title container consumes mouseDown.
-        // Its draggable flag alone does not initiate a drag on this OS version.
-        if shouldDragToolbar(with: event) {
-            makeKeyAndOrderFront(nil)
-            performDrag(with: event)
-            return
-        }
+        let dragToolbar = shouldDragToolbar(with: event)
+        // AppKit must process the original click to activate the app and its
+        // window. Raising the window and requesting activation ourselves skips
+        // that event handling and can leave an inactive window in front.
         super.sendEvent(event)
+        // The native toolbar title container consumes mouseDown without
+        // starting a drag on this OS version; supply only the missing drag.
+        if dragToolbar {
+            // This is a user click, so activation must take precedence over
+            // the current foreground app. activate() alone is cooperative and
+            // can leave us inactive. Command-drag must not take focus.
+            if !event.modifierFlags.contains(.command) {
+                if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+                makeKeyAndOrderFront(nil)
+            }
+            performDrag(with: event)
+        }
     }
 }

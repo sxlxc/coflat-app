@@ -212,7 +212,7 @@ enum IntegrationTests {
             override func performDrag(with event: NSEvent) { dragEvent = event }
         }
         let window = DragTestWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 300),
-                                   styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
+                                   styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
         window.title = "Drag event routing"
@@ -228,7 +228,7 @@ enum IntegrationTests {
         content.addSubview(band)
         window.toolbarDragRegion = band
         try require(band.bounds.height > 20, "event test covers the full native toolbar height")
-        for fraction in [0.15, 0.5, 0.85] {
+        for fraction in [0.25, 0.5, 0.75] {
             for x in [150.0, 300.0, 550.0] {
                 let point = band.convert(NSPoint(x: x, y: band.bounds.height * fraction), to: nil)
                 let event = try toolbarMouseEvent(window, at: point)
@@ -236,16 +236,44 @@ enum IntegrationTests {
                 // Exercise NSApplication -> NSWindow -> performDrag, with the
                 // real toolbar in front. Never call the drag view directly.
                 NSApp.postEvent(event, atStart: false)
+                NSApp.postEvent(try toolbarMouseEvent(window, at: point, type: .leftMouseUp), atStart: false)
                 try await waitUntil { window.dragEvent != nil }
                 try require(window.dragEvent?.locationInWindow == point && window.dragEvent?.type == .leftMouseDown
                             && window.dragEvent?.windowNumber == window.windowNumber,
                             "queued toolbar click reaches native window dragging at \(point)")
             }
         }
+        let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 100),
+                             styleMask: [.titled], backing: .buffered, defer: false)
+        other.isReleasedWhenClosed = false
+        defer { other.close() }
+        other.makeKeyAndOrderFront(nil)
+        try await waitUntil { other.isKeyWindow }
+        window.dragEvent = nil
+        let click = try toolbarMouseEvent(window, at: band.convert(NSPoint(x: 300, y: band.bounds.midY), to: nil))
+        NSApp.postEvent(click, atStart: false)
+        NSApp.postEvent(try toolbarMouseEvent(window, at: click.locationInWindow, type: .leftMouseUp), atStart: false)
+        try await waitUntil { window.dragEvent != nil && window.isKeyWindow && NSApp.isActive }
+        try require(window.isMainWindow, "toolbar click makes an unfocused window key and main")
+        // Use a real foreground-app transition: deactivate() alone leaves the
+        // Window Server targeting this process and does not model switching apps.
+        guard let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first else {
+            throw Failure(message: "Finder is required for the inactive-app toolbar regression")
+        }
+        NSApp.yieldActivation(to: finder)
+        finder.activate(options: [])
+        try await waitUntil { finder.isActive && !NSApp.isActive }
+        try require(!window.isKeyWindow, "activation regression starts with another app focused")
+        window.dragEvent = nil
+        NSApp.postEvent(try toolbarMouseEvent(window, at: click.locationInWindow), atStart: false)
+        NSApp.postEvent(try toolbarMouseEvent(window, at: click.locationInWindow, type: .leftMouseUp), atStart: false)
+        try await waitUntil { window.dragEvent != nil && NSApp.isActive && window.isKeyWindow }
+        try require(window.isMainWindow, "toolbar click activates an inactive app and focuses its window")
     }
 
-    static func toolbarMouseEvent(_ window: NSWindow, at point: NSPoint, clickCount: Int = 1) throws -> NSEvent {
-        guard let event = NSEvent.mouseEvent(with: .leftMouseDown, location: point,
+    static func toolbarMouseEvent(_ window: NSWindow, at point: NSPoint, clickCount: Int = 1,
+                                  type: NSEvent.EventType = .leftMouseDown) throws -> NSEvent {
+        guard let event = NSEvent.mouseEvent(with: type, location: point,
                                             modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                             windowNumber: window.windowNumber, context: nil, eventNumber: 1,
                                             clickCount: clickCount, pressure: 1) else {
@@ -380,7 +408,7 @@ enum IntegrationTests {
         // Hit-test from the window frame, not the content container: native
         // toolbar/title views cover the backdrop and handle most real clicks.
         for x in [bar.minX + 30, bar.midX, bar.maxX - 30] {
-            for fraction in [0.15, 0.5, 0.85] {
+            for fraction in [0.25, 0.5, 0.75] {
                 let point = NSPoint(x: x, y: bar.minY + bar.height * fraction)
                 guard let hit = frame.hitTest(point) else {
                     throw Failure(message: "Missing toolbar hit target at \(point)")
@@ -388,6 +416,17 @@ enum IntegrationTests {
                 let event = try toolbarMouseEvent(window, at: frame.convert(point, to: nil))
                 try require(window.shouldDragToolbar(with: event),
                             "window intercepts toolbar dragging at \(point) before \(type(of: hit))")
+            }
+        }
+        let size = window.frame.size
+        for distance in [0.0, 1.0, 4.0, 7.0] {
+            for point in [NSPoint(x: size.width / 2, y: size.height - distance),
+                          NSPoint(x: distance, y: size.height - 20),
+                          NSPoint(x: size.width - distance, y: size.height - 20),
+                          NSPoint(x: distance, y: size.height - distance),
+                          NSPoint(x: size.width - distance, y: size.height - distance)] {
+                try require(!window.shouldDragToolbar(with: toolbarMouseEvent(window, at: point)),
+                            "toolbar leaves frame edges and corners to native resizing at \(point)")
             }
         }
         let bodyPoint = controller.webView.convert(NSPoint(x: controller.webView.bounds.midX,
