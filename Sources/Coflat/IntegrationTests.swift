@@ -163,38 +163,70 @@ enum IntegrationTests {
     }
 
     static func checkToolbar(_ controller: EditorWindowController) async throws {
-        guard let container = controller.webView.superview,
-              let background = container.subviews.compactMap({ $0 as? NSVisualEffectView }).first else {
-            throw Failure(message: "Missing native blurred toolbar")
+        guard let container = controller.webView.superview, let window = controller.window else {
+            throw Failure(message: "Missing native toolbar")
         }
-        try require(background.material == .titlebar && background.blendingMode == .withinWindow
-                    && background.state == .followsWindowActiveState && background.alphaValue == 1,
-                    "toolbar uses the native titlebar blur and follows window activity")
-        try require(!container.subviews.contains { $0 is NSGlassEffectView },
-                    "toolbar has no refractive Liquid Glass overlay")
+        guard let host = container.enclosingScrollView else {
+            throw Failure(message: "Missing native scroll-edge host")
+        }
+        try require(abs(host.contentView.bounds.width - container.bounds.width) < 1
+                    && abs(host.contentView.bounds.height - container.bounds.height) < 1
+                    && !host.automaticallyAdjustsContentInsets,
+                    "native effect host adds no second scroll range or toolbar inset")
+        try require(!window.titlebarAppearsTransparent && window.toolbarStyle == .unified
+                    && window.titlebarSeparatorStyle == .none,
+                    "toolbar uses AppKit's unified background without a hover-dependent separator")
+        try require(!container.subviews.contains { $0 is NSVisualEffectView || $0 is NSGlassEffectView },
+                    "toolbar background is drawn by AppKit without a custom overlay")
         try checkToolbarDragRegions(controller)
         let bodyPoint = NSPoint(x: container.bounds.midX, y: container.bounds.midY)
         let bodyHit = container.hitTest(bodyPoint)
         try require(bodyHit === controller.webView || bodyHit?.isDescendant(of: controller.webView) == true,
                     "document body keeps its own mouse interactions")
-        try await checkWindowDrag()
-        // The drag fixture temporarily owns the key window. Restore activity
-        // before sampling a material whose appearance follows window activity.
+        // Capture both window states before the synthetic drag fixture changes
+        // foreground applications.
         controller.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         try await waitUntil { controller.window?.isKeyWindow == true }
-        // Color the live document to make an opaque toolbar unmistakable in
-        // the visual artifacts. No reflection or duplicate content is created.
+        try await captureWindow(controller, name: "toolbar-active")
+        var hoverSamples: [[NSColor]] = []
+        let savedPointer = NSEvent.mouseLocation
+        let desktopTop = NSScreen.screens.first?.frame.maxY ?? 0
+        defer { CGWarpMouseCursorPosition(CGPoint(x: savedPointer.x, y: desktopTop - savedPointer.y)) }
+        for (name, y) in [("away", window.contentLayoutRect.midY), ("hover", window.frame.height - 25)] {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            let point = window.convertPoint(toScreen: NSPoint(x: window.frame.width * 0.7, y: y))
+            CGWarpMouseCursorPosition(CGPoint(x: point.x, y: desktopTop - point.y))
+            try await Task.sleep(for: .milliseconds(700))
+            guard window.isKeyWindow && NSApp.isActive,
+                  let bitmap = try await captureWindow(controller, name: "toolbar-" + name),
+                  let frame = window.contentView?.superview else {
+                throw Failure(message: "Hover capture requires the active test window")
+            }
+            let scale = CGFloat(bitmap.pixelsWide) / frame.bounds.width
+            let edge = frame.bounds.maxY - window.contentLayoutRect.maxY
+            hoverSamples.append([-2.0, -0.5, 0, 0.5, 1, 2].compactMap { offset in
+                bitmap.colorAt(x: Int(frame.bounds.width * 0.7 * scale),
+                               y: Int((edge + offset) * scale))?.usingColorSpace(.deviceRGB)
+            })
+        }
+        try require(hoverSamples.count == 2 && hoverSamples.allSatisfy { $0.count == 6 }
+                    && zip(hoverSamples[0], hoverSamples[1]).allSatisfy { a, b in
+                        abs(a.redComponent - b.redComponent) < 0.02
+                            && abs(a.greenComponent - b.greenComponent) < 0.02
+                            && abs(a.blueComponent - b.blueComponent) < 0.02
+                    }, "toolbar edge looks the same with the pointer over it or away")
         var samples: [NSColor] = []
         for color in ["red", "blue"] {
             try await controller.call("document.querySelector('.cm-content').style.backgroundColor = color", arguments: ["color": color])
             try await Task.sleep(for: .milliseconds(300))
             if let bitmap = try await captureWindow(controller, name: "toolbar-" + color),
-               let frame = controller.window?.contentView?.superview {
+               let frame = window.contentView?.superview {
                 let editorFrame = controller.webView.convert(controller.webView.bounds, to: frame)
                 let scale = CGFloat(bitmap.pixelsWide) / frame.bounds.width
                 let x = Int(editorFrame.midX * scale)
-                let y = Int((frame.bounds.maxY - editorFrame.maxY + 5) * scale)
+                let y = Int((frame.bounds.maxY - editorFrame.maxY + 20) * scale)
                 if let sample = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) { samples.append(sample) }
             }
         }
@@ -202,8 +234,33 @@ enum IntegrationTests {
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
             try require(samples.count == 2 && samples[0].redComponent > samples[1].redComponent + 0.05
                         && samples[1].blueComponent > samples[0].blueComponent + 0.05,
-                        "rendered toolbar tint changes with actual document content underneath")
+                        "native scroll-edge blur samples live document content beneath the toolbar")
         }
+        let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+                             styleMask: [.titled], backing: .buffered, defer: false)
+        other.isReleasedWhenClosed = false
+        defer {
+            other.close()
+            window.makeKeyAndOrderFront(nil)
+        }
+        other.makeKeyAndOrderFront(nil)
+        try await waitUntil { !window.isKeyWindow && !window.isMainWindow }
+        try await Task.sleep(for: .milliseconds(300))
+        if let bitmap = try await captureWindow(controller, name: "toolbar-inactive"),
+           let frame = window.contentView?.superview {
+            let editorFrame = controller.webView.convert(controller.webView.bounds, to: frame)
+            let scale = CGFloat(bitmap.pixelsWide) / frame.bounds.width
+            let toolbarY = Int((frame.bounds.maxY - editorFrame.maxY + 5) * scale)
+            let sidebarY = Int((frame.bounds.maxY - editorFrame.midY) * scale)
+            let toolbarColor = bitmap.colorAt(x: Int(editorFrame.midX * scale), y: toolbarY)?.usingColorSpace(.deviceRGB)
+            let sidebarColor = bitmap.colorAt(x: Int(editorFrame.minX * scale / 2), y: sidebarY)?.usingColorSpace(.deviceRGB)
+            guard let toolbarColor, let sidebarColor else { throw Failure(message: "Missing inactive toolbar samples") }
+            try require(toolbarColor.redComponent > sidebarColor.redComponent + 0.02,
+                        "inactive toolbar is visibly brighter than the sidebar")
+        }
+        other.close()
+        window.makeKeyAndOrderFront(nil)
+        try await checkWindowDrag()
     }
 
     static func checkWindowDrag() async throws {
@@ -400,8 +457,7 @@ enum IntegrationTests {
 
     static func checkToolbarDragRegions(_ controller: EditorWindowController) throws {
         guard let window = controller.window as? DocumentWindow, let frame = window.contentView?.superview,
-              let container = controller.webView.superview,
-              let background = container.subviews.compactMap({ $0 as? NSVisualEffectView }).first else {
+              let background = window.toolbarDragRegion else {
             throw Failure(message: "Missing toolbar drag region")
         }
         let bar = background.convert(background.bounds, to: frame)
@@ -573,6 +629,12 @@ enum IntegrationTests {
                 let hold = Double(ProcessInfo.processInfo.environment["COFLAT_LAUNCH_HOLD_SECONDS"] ?? "0.5") ?? 0.5
                 try await Task.sleep(for: .seconds(hold))
                 document.close()
+                exit(0)
+            }
+            if ProcessInfo.processInfo.environment["COFLAT_TOOLBAR_ONLY"] == "1" {
+                try await checkLayout(controller)
+                try await checkToolbar(controller)
+                print("TOOLBAR TESTS PASSED")
                 exit(0)
             }
             try await checkSidebar(folder)

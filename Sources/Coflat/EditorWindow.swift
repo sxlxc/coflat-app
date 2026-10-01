@@ -63,7 +63,8 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         window.delegate = self
         window.minSize = NSSize(width: 650, height: 400)
         window.title = document?.displayName ?? workspace?.lastPathComponent ?? "Coflat"
-        window.titlebarAppearsTransparent = true
+        window.titlebarAppearsTransparent = false
+        // Draw a stable content edge below; AppKit's separator changes on hover.
         window.titlebarSeparatorStyle = .none
         window.backgroundColor = .textBackgroundColor
         window.tabbingIdentifier = self.workspace?.path ?? "Coflat.Documents"
@@ -126,25 +127,21 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
             self.topInset = inset
             self.updateTopInset()
         }
-        // Use the native titlebar blur over the scrolling document, without
-        // Liquid Glass refraction. Let AppKit handle appearance, window activity,
-        // and Reduce Transparency rather than adjusting the material's opacity.
-        let background = NSVisualEffectView()
-        background.material = .titlebar
-        background.blendingMode = .withinWindow
-        background.state = .followsWindowActiveState
-        (window as? DocumentWindow)?.toolbarDragRegion = background
-        background.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(background)
+        // AppKit owns the toolbar's glass controls and scroll-edge background.
+        // This clear view measures the drag band and the editor's scrolling inset.
+        let toolbarRegion = NSView()
+        (window as? DocumentWindow)?.toolbarDragRegion = toolbarRegion
+        toolbarRegion.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(toolbarRegion)
         NSLayoutConstraint.activate([
-            background.topAnchor.constraint(equalTo: container.topAnchor),
-            background.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            background.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            background.bottomAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor)
+            toolbarRegion.topAnchor.constraint(equalTo: container.topAnchor),
+            toolbarRegion.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            toolbarRegion.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            toolbarRegion.bottomAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor)
         ])
         if markdown != nil {
             webView.translatesAutoresizingMaskIntoConstraints = false
-            container.addSubview(webView, positioned: .below, relativeTo: background)
+            container.addSubview(webView, positioned: .below, relativeTo: toolbarRegion)
             NSLayoutConstraint.activate([
                 webView.topAnchor.constraint(equalTo: container.topAnchor),
                 webView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
@@ -152,8 +149,6 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
                 webView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
             ])
         }
-        // Transparent titlebars do not reliably draw AppKit's titlebar separator.
-        // Keep a native separator at the content edge.
         let separator = NSBox()
         separator.boxType = .separator
         separator.translatesAutoresizingMaskIntoConstraints = false
@@ -164,7 +159,24 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
             separator.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             separator.heightAnchor.constraint(equalToConstant: 1)
         ])
-        editorContainer.view = container
+        // NSScrollView supplies AppKit's native blurred scroll-edge effect.
+        // WKWebView alone uses a solid-color backing instead. Keep the host
+        // viewport-sized: CodeMirror still owns scrolling, and updateTopInset
+        // accounts for the toolbar once, without native content inset adjustment.
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.hasVerticalScroller = false
+        scroll.hasHorizontalScroller = false
+        scroll.verticalScrollElasticity = .none
+        scroll.horizontalScrollElasticity = .none
+        container.translatesAutoresizingMaskIntoConstraints = false
+        scroll.documentView = container
+        NSLayoutConstraint.activate([
+            container.widthAnchor.constraint(equalTo: scroll.widthAnchor),
+            container.heightAnchor.constraint(equalTo: scroll.heightAnchor)
+        ])
+        editorContainer.view = scroll
         let editorItem = NSSplitViewItem(viewController: editorContainer)
         editorItem.minimumThickness = 400
         split.addSplitViewItem(editorItem)
@@ -199,6 +211,9 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
             }
         }
         sidebarItem.isCollapsed = !session.sidebarVisible || workspace == nil
+        // Native tabs copy divider positions when selecting a window. Commit
+        // the restored collapse geometry before that synchronization occurs.
+        split.view.layoutSubtreeIfNeeded()
         sidebar.restoreExpandedFolders(session.expandedFolders)
     }
 
