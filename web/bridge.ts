@@ -1,3 +1,5 @@
+import type { SearchState } from "./search";
+
 export interface TextEdit {
   readonly from: number;
   readonly to: number;
@@ -5,6 +7,8 @@ export interface TextEdit {
 }
 
 type MessagePayload =
+  | ({ readonly type: "search" } & SearchState)
+  | { readonly type: "find" }
   | { readonly type: "ready" | "initialized" }
   | { readonly type: "change"; readonly baseRevision: number; readonly revision: number; readonly changes: readonly TextEdit[] }
   | { readonly type: "resynchronize"; readonly revision: number; readonly source: string }

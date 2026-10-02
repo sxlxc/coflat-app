@@ -192,11 +192,16 @@ enum IntegrationTests {
         var hoverSamples: [[NSColor]] = []
         let savedPointer = NSEvent.mouseLocation
         let desktopTop = NSScreen.screens.first?.frame.maxY ?? 0
+        let editorLeft = controller.webView.convert(controller.webView.bounds, to: nil).minX
+        let searchLeft = controller.nativeSearch.field.convert(controller.nativeSearch.field.bounds, to: nil).minX
+        // Sample the toolbar background, away from the native search control's
+        // hover-dependent glass and shadow.
+        let sampleX = (editorLeft + searchLeft) / 2
         defer { CGWarpMouseCursorPosition(CGPoint(x: savedPointer.x, y: desktopTop - savedPointer.y)) }
         for (name, y) in [("away", window.contentLayoutRect.midY), ("hover", window.frame.height - 25)] {
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
-            let point = window.convertPoint(toScreen: NSPoint(x: window.frame.width * 0.7, y: y))
+            let point = window.convertPoint(toScreen: NSPoint(x: sampleX, y: y))
             CGWarpMouseCursorPosition(CGPoint(x: point.x, y: desktopTop - point.y))
             try await Task.sleep(for: .milliseconds(700))
             guard window.isKeyWindow && NSApp.isActive,
@@ -207,7 +212,7 @@ enum IntegrationTests {
             let scale = CGFloat(bitmap.pixelsWide) / frame.bounds.width
             let edge = frame.bounds.maxY - window.contentLayoutRect.maxY
             hoverSamples.append([-2.0, -0.5, 0, 0.5, 1, 2].compactMap { offset in
-                bitmap.colorAt(x: Int(frame.bounds.width * 0.7 * scale),
+                bitmap.colorAt(x: Int(sampleX * scale),
                                y: Int((edge + offset) * scale))?.usingColorSpace(.deviceRGB)
             })
         }
@@ -470,6 +475,11 @@ enum IntegrationTests {
                     throw Failure(message: "Missing toolbar hit target at \(point)")
                 }
                 let event = try toolbarMouseEvent(window, at: frame.convert(point, to: nil))
+                let search = controller.nativeSearch.field
+                if search.convert(search.bounds, to: frame).contains(point) {
+                    try require(!window.shouldDragToolbar(with: event), "search field receives clicks instead of dragging the window")
+                    continue
+                }
                 try require(window.shouldDragToolbar(with: event),
                             "window intercepts toolbar dragging at \(point) before \(type(of: hit))")
             }
@@ -558,10 +568,13 @@ enum IntegrationTests {
         try require(try Data(contentsOf: copy) == document.mirror.buffer.data(), "text Save As writes current edits")
         try require(document.recoveryRecord().fileType == "public.plain-text", "text recovery records preserve the editor type")
         try await controller.call("window.coflat.command('find')")
-        try await waitForScript(controller, "document.querySelector('.cm-search') !== null")
+        try await waitUntil { controller.nativeSearch.fieldEditor != nil }
+        controller.nativeSearch.setQuery("Edited")
+        try await waitUntil { controller.nativeSearch.snapshot?.total == 1 }
         controller.webViewWebContentProcessDidTerminate(controller.webView)
         try await waitUntil { controller.isReady }
         try await waitForScript(controller, "document.querySelector('.text-editor') !== null && window.coflat.inspect().source.startsWith('Edited')")
+        try await waitUntil { controller.nativeSearch.snapshot?.total == 1 }
         try require(true, "renderer recovery restores the plain-text editor and edits")
         document.close()
         guard let reopened = await app.load(copy, workspace: folder, alongside: alongside),
@@ -637,6 +650,11 @@ enum IntegrationTests {
                 print("TOOLBAR TESTS PASSED")
                 exit(0)
             }
+            if ProcessInfo.processInfo.environment["COFLAT_SEARCH_ONLY"] == "1" {
+                try await checkSearch(app: app, folder: folder)
+                print("SEARCH TESTS PASSED")
+                exit(0)
+            }
             try await checkSidebar(folder)
             try await checkLayout(controller)
             try await checkNativeTyping(controller)
@@ -653,6 +671,7 @@ enum IntegrationTests {
             try await checkRendererSafety(app: app, folder: folder)
             try await checkWorkspaceAdoption(app: app, folder: folder)
             try await checkSessionRestoration(app: app, folder: folder)
+            try await checkSearch(app: app, folder: folder)
             let inspected = try await controller.call("return window.coflat.inspect()") as? [String: Any]
             try require(inspected?["source"] as? String == document.mirror.buffer.text, "bundled editor mounts the native document")
             try require(inspected?["cstText"] as? String == document.mirror.buffer.text, "CST text matches native mirror")
@@ -765,8 +784,9 @@ enum IntegrationTests {
             try await waitForScript(resourceController, "!Array.from(document.querySelectorAll('[title]')).some(element => element.title.startsWith('Edit '))")
             try require(true, "rendered blocks have no Edit hover tooltips")
             try await resourceController.call("window.coflat.command('find')")
-            try await waitForScript(resourceController, "document.querySelector('.cm-search') !== null")
-            try require(true, "Find and Replace opens the CodeMirror search panel")
+            try await waitUntil { resourceController.nativeSearch.fieldEditor != nil }
+            try await waitForScript(resourceController, "document.querySelector('.cm-search') === null")
+            try require(true, "Find focuses native search without opening a web panel")
             let screenshot = try await resourceController.webView.takeSnapshot(configuration: nil)
             if let data = screenshot.tiffRepresentation, let bitmap = NSBitmapImageRep(data: data), let png = bitmap.representation(using: .png, properties: [:]) {
                 let output = URL(fileURLWithPath: ProcessInfo.processInfo.environment["COFLAT_TEST_OUTPUT"] ?? "/private/tmp/coflat-app-tests")

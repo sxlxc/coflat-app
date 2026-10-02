@@ -23,12 +23,10 @@ body { background: var(--cf-bg); color: var(--cf-fg); }
 .notice-row { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
 .notice-row + .notice-row { margin-top: 8px; }
 .notice-row button { border: 0; background: transparent; color: inherit; cursor: pointer; font-size: 16px; }
-.cm-search { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 10px 32px 10px 12px !important; font: 13px -apple-system, sans-serif; }
-.cm-search input, .cm-search button { box-sizing: border-box; border: 1px solid var(--cf-border); border-radius: 5px; padding: 4px 8px; background: var(--cf-bg); color: var(--cf-fg); }
-.cm-search input[type=checkbox] { accent-color: Highlight; }
-.cm-search label { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
-.cm-search button:hover { background: var(--cf-subtle); }
-.cm-search :focus-visible, .notice-row button:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+.notice-row button:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+#editor .cm-editor[data-app-search] .cm-selectionMatch { background: transparent; }
+#editor .cm-editor .app-search-match { background: light-dark(#ffdf7180, #c4a02c80); border-radius: 2px; }
+#editor .cm-editor .app-search-match-active { background: light-dark(#ffc243, #a66c00); outline: 1px solid light-dark(#a56a00, #ffd56a); }
 #editor .cm-panels-top { margin-top: var(--toolbar-inset, 0px); }
 button, input { font: inherit; }
 .text-editor { background: var(--cf-bg); color: var(--cf-fg); }

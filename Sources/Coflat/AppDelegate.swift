@@ -175,12 +175,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(editorCommand) {
             switch menuItem.representedObject as? String {
-            case "undo": return current?.canUndo == true
-            case "redo": return current?.canRedo == true
+            case "undo": return current?.nativeSearch.fieldEditor.map { $0.undoManager?.canUndo == true } ?? (current?.canUndo == true)
+            case "redo": return current?.nativeSearch.fieldEditor.map { $0.undoManager?.canRedo == true } ?? (current?.canRedo == true)
+            case "selectAll": return current?.nativeSearch.fieldEditor != nil || current?.isReady == true
+            case "find": return current?.markdown != nil
             default: return current?.isReady == true
             }
         }
-        if menuItem.action == #selector(toggleSidebar) { return current?.workspace != nil }
+        if menuItem.action == #selector(toggleSidebar) { return current?.canToggleSidebar == true }
         return true
     }
 
@@ -217,7 +219,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             guard !entries.isEmpty || controller.markdown == nil else { return nil }
             return WindowSession(documents: entries, workspace: controller.workspace?.path,
                                  selectedFile: selected.markdown?.fileURL?.path, frame: NSStringFromRect(window.frame),
-                                 sidebarVisible: selected.sidebarVisible, expandedFolders: selected.expandedFolders)
+                                 sidebarVisible: selected.fileSidebarVisible, expandedFolders: selected.expandedFolders)
         }
         return sessions
     }
@@ -374,7 +376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         item(edit, "Paste", #selector(NSText.paste(_:)), "v")
         item(edit, "Select All", #selector(editorCommand), "a", target: self).representedObject = "selectAll"
         edit.addItem(.separator())
-        item(edit, "Find and Replace…", #selector(editorCommand), "f", target: self).representedObject = "find"
+        item(edit, "Find…", #selector(editorCommand), "f", target: self).representedObject = "find"
         item(edit, "Find Next", #selector(editorCommand), "g", target: self).representedObject = "findNext"
         item(edit, "Find Previous", #selector(editorCommand), "g", target: self, modifiers: [.command, .shift]).representedObject = "findPrevious"
         let view = submenu("View")

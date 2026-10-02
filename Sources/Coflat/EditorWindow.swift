@@ -24,6 +24,9 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     let webView: WKWebView
     private let resources: ResourceHandler
     private let sidebar = FolderSidebar()
+    private let sidebarContainer = NSViewController()
+    private(set) lazy var nativeSearch = NativeSearch(owner: self)
+    private var previousSidebarLayout: (visible: Bool, width: CGFloat)?
     private let split = NSSplitViewController()
     private var sidebarItem: NSSplitViewItem!
     private var appearanceObservation: NSKeyValueObservation?
@@ -36,7 +39,9 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     private(set) var nativeChangeTimings: [Double] = []
     #endif
     enum EditorState { case loading, ready, unresponsive, recovering, disposed }
-    private(set) var editorState: EditorState = .loading
+    private(set) var editorState: EditorState = .loading {
+        didSet { if editorState != .ready { nativeSearch.editorUnavailable() } }
+    }
     var isReady: Bool { editorState == .ready }
     private lazy var rpc: EditorRPC = {
         let rpc = EditorRPC(webView: webView)
@@ -115,7 +120,20 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
             (NSApp.delegate as? AppDelegate)?.open(url, workspace: self.workspace, alongside: self.window)
         }
         sidebar.setFolder(workspace)
-        sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebar)
+        sidebarContainer.view = NSView()
+        for child in [sidebar, nativeSearch] as [NSViewController] {
+            sidebarContainer.addChild(child)
+            child.view.translatesAutoresizingMaskIntoConstraints = false
+            sidebarContainer.view.addSubview(child.view)
+            NSLayoutConstraint.activate([
+                child.view.leadingAnchor.constraint(equalTo: sidebarContainer.view.leadingAnchor),
+                child.view.trailingAnchor.constraint(equalTo: sidebarContainer.view.trailingAnchor),
+                child.view.topAnchor.constraint(equalTo: sidebarContainer.view.topAnchor),
+                child.view.bottomAnchor.constraint(equalTo: sidebarContainer.view.bottomAnchor),
+            ])
+        }
+        nativeSearch.view.isHidden = true
+        sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarContainer)
         sidebarItem.minimumThickness = 200
         sidebarItem.maximumThickness = 360
         sidebarItem.isCollapsed = workspace == nil
@@ -201,7 +219,28 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     }
 
     var sidebarVisible: Bool { !sidebarItem.isCollapsed }
+    var fileSidebarVisible: Bool { previousSidebarLayout?.visible ?? sidebarVisible }
+    var canToggleSidebar: Bool { workspace != nil || nativeSearch.isSearching }
     var expandedFolders: [String] { sidebar.expandedFolders }
+
+    func showSearchResults(_ visible: Bool) {
+        if visible {
+            previousSidebarLayout = (sidebarVisible, sidebarContainer.view.frame.width)
+            sidebarItem.isCollapsed = false
+        } else if let previous = previousSidebarLayout {
+            sidebarItem.isCollapsed = !previous.visible
+            if previous.width >= 200 { split.splitView.setPosition(previous.width, ofDividerAt: 0) }
+            previousSidebarLayout = nil
+        }
+        sidebar.view.isHidden = visible
+        nativeSearch.view.isHidden = !visible
+    }
+
+    func focusEditor() {
+        guard isReady else { return }
+        window?.makeFirstResponder(webView)
+        command("focus")
+    }
     func restoreLayout(_ session: WindowSession) {
         if let window {
             let frame = NSRectFromString(session.frame)
@@ -223,6 +262,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         window?.tabbingIdentifier = url.path
         sidebar.setFolder(url)
         sidebarItem.isCollapsed = false
+        if previousSidebarLayout != nil { previousSidebarLayout?.visible = true }
         // Resource providers cache relative paths for a mounted editor. Reload
         // after the caller has flushed, so the new root takes effect immediately.
         if isReady { reloadSource() }
@@ -267,12 +307,17 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
             switch type {
             case "initialized":
                 editorState = .ready
+                nativeSearch.editorReady()
                 recoveryBar.isHidden = true
                 updateTopInset()
                 updateStatus()
                 if let bibliographyMessage { notice(bibliographyMessage, category: "bibliography") }
                 if crashes > 0 { notice("Editor restored from the latest synchronized text. Undo history was reset.") }
                 initialized?()
+            case "search":
+                nativeSearch.receive(try JSONDecoder().decode(SearchSnapshot.self, from: JSONSerialization.data(withJSONObject: body)))
+            case "find":
+                nativeSearch.begin()
             case "change":
                 guard let base = body["baseRevision"] as? Int, let revision = body["revision"] as? Int,
                       let changes = body["changes"] else { throw DocumentError.invalidChange }
@@ -346,6 +391,20 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     }
 
     func command(_ name: String) {
+        if let field = nativeSearch.fieldEditor {
+            switch name {
+            case "selectAll": field.selectAll(nil); return
+            case "undo": field.undoManager?.undo(); return
+            case "redo": field.undoManager?.redo(); return
+            default: break
+            }
+        }
+        switch name {
+        case "find": nativeSearch.begin(); return
+        case "findNext": nativeSearch.navigate(1); return
+        case "findPrevious": nativeSearch.navigate(-1); return
+        default: break
+        }
         guard isReady else { return }
         Task { @MainActor in
             do { try await call("return window.coflat.command(name)", arguments: ["name": name]) }
@@ -478,9 +537,10 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         (NSApp.delegate as? AppDelegate)?.rememberSession()
     }
     @objc func openFolder(_ sender: Any?) { (NSApp.delegate as? AppDelegate)?.openFolder(sender) }
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.init("sidebarMenu"), .sidebarTrackingSeparator, .flexibleSpace] }
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.init("sidebarMenu"), .sidebarTrackingSeparator, .flexibleSpace, .init("search")] }
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.flexibleSpace] + toolbarAllowedItemIdentifiers(toolbar) }
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        if identifier.rawValue == "search" { return nativeSearch.toolbarItem }
         guard identifier.rawValue == "sidebarMenu" else { return nil }
         let item = NSMenuToolbarItem(itemIdentifier: identifier)
         item.label = "Sidebar"
@@ -508,12 +568,13 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.items.first?.title = sidebarItem.isCollapsed ? "Show Sidebar" : "Hide Sidebar"
-        menu.items.first?.isEnabled = workspace != nil
+        menu.items.first?.isEnabled = canToggleSidebar
     }
 
     func dispose() {
         guard !disposed else { return }; disposed = true
         editorState = .disposed
+        nativeSearch.dispose()
         rpc.dispose()
         appearanceObservation?.invalidate(); appearanceObservation = nil
         sidebar.dispose(); resources.dispose()

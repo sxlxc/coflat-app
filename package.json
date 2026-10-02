@@ -8,10 +8,10 @@
     "build": "bash scripts/build.sh",
     "build:web": "vite build",
     "typecheck": "tsc --noEmit",
-    "test": "bun test web/bridge.test.ts",
+    "test": "bun test web/*.test.ts",
     "test:native": "bash scripts/test-native.sh",
     "test:integration": "bash scripts/integration.sh",
-    "check": "bun run typecheck && bun test web/bridge.test.ts && bash scripts/test-native.sh",
+    "check": "bun run typecheck && bun run test && bash scripts/test-native.sh",
     "start": "open build/Coflat.app"
   },
   "dependencies": {

@@ -1,12 +1,12 @@
 import { mountEditor } from "@chaoxu/coflat";
 import { redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
-import { openSearchPanel, findNext, findPrevious } from "@codemirror/search";
 import { EditorView, ViewPlugin } from "@codemirror/view";
 import type { ChangeSet } from "@codemirror/state";
 import "@chaoxu/coflat/style.css";
 import "./style.css";
 import { Bridge, type NativeMessage, type TextEdit } from "./bridge";
 import { mountTextEditor, type EditorSurface } from "./text-editor";
+import { DocumentSearch, type SearchRequest } from "./search";
 
 interface InitialDocument {
   readonly source: string;
@@ -27,6 +27,10 @@ declare global {
       barrier(hold?: boolean): Promise<{ session: string; revision: number; position: number }>;
       release(): void;
       command(command: string): boolean;
+      setSearch(request: SearchRequest): void;
+      searchPage(generation: number, version: number, offset: number): ReturnType<DocumentSearch["page"]>;
+      selectSearch(index: number, generation: number, version: number): boolean;
+      navigateSearch(direction: 1 | -1, generation: number): boolean;
       appearance(dark: boolean): void;
       setTopInset(inset: number): void;
       notice(message: string, category?: string): void;
@@ -44,6 +48,7 @@ const root = parent;
 const notification = notice;
 let editor: EditorSurface | null = null;
 let view: EditorView | null = null;
+let search: DocumentSearch | null = null;
 let bridge: Bridge | null = null;
 let statusTimer: ReturnType<typeof setTimeout> | undefined;
 let bibliographyStatus: unknown = null;
@@ -119,6 +124,15 @@ function initialize(initial: InitialDocument): void {
   bridgeTimings.length = 0;
   const current = new Bridge(initial.session, post);
   bridge = current;
+  search = new DocumentSearch((state) => {
+    void post({ type: "search", session: initial.session, ...state }).catch((error: unknown) => {
+      if (bridge === current) showNotice(String(error), "search");
+    });
+  }, () => {
+    void post({ type: "find", session: initial.session }).catch((error: unknown) => {
+      if (bridge === current) showNotice(String(error), "search");
+    });
+  });
   const onChange = (changes: ChangeSet): void => {
     const start = initial.diagnostics ? performance.now() : 0;
     const edits: TextEdit[] = [];
@@ -134,7 +148,7 @@ function initialize(initial: InitialDocument): void {
       if (bridgeTimings.length > 200) bridgeTimings.shift();
     }
   };
-  const extensions = [EditorView.scrollMargins.of(() => ({ top: topInset })), ViewPlugin.define((mounted) => {
+  const extensions = [search.extension, EditorView.scrollMargins.of(() => ({ top: topInset })), ViewPlugin.define((mounted) => {
     view = mounted;
     return { destroy() { if (view === mounted) view = null; } };
   })];
@@ -211,9 +225,11 @@ function command(name: string): boolean {
   switch (name) {
     case "undo": return undo(view);
     case "redo": return redo(view);
-    case "find": return openSearchPanel(view);
-    case "findNext": return findNext(view);
-    case "findPrevious": return findPrevious(view);
+    case "find":
+      if (bridge) void post({ type: "find", session: bridge.session });
+      return true;
+    case "findNext": return search?.navigate(1) ?? false;
+    case "findPrevious": return search?.navigate(-1) ?? false;
     case "selectAll": {
       const focused = document.activeElement;
       if (focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement) focused.select();
@@ -227,6 +243,10 @@ function command(name: string): boolean {
 
 window.coflat = {
   initialize, snapshot, barrier, command, appearance, setTopInset, notice: showNotice,
+  setSearch(request) { search?.setQuery(request); },
+  searchPage(generation, version, offset) { return search?.page(generation, version, offset) ?? null; },
+  selectSearch(index, generation, version) { return search?.select(index, generation, version) ?? false; },
+  navigateSearch(direction, generation) { return search?.navigate(direction, generation) ?? false; },
   release() { root.inert = false; },
   insert(text, position) { editor?.insertText(text, position === undefined ? {} : { position }); },
   async measure(position) {
@@ -247,6 +267,8 @@ window.coflat = {
     return {
       source: editor?.getDoc(), cstText: editor?.getCst()?.text,
       revision: bridge?.revision, session: bridge?.session,
+      search: search?.state(),
+      selection: view ? { from: view.state.selection.main.from, to: view.state.selection.main.to } : null,
       canUndo: view ? undoDepth(view.state) > 0 : false,
       math: document.querySelectorAll(".katex").length,
       images: [...document.images].map((image) => ({ complete: image.complete, width: image.naturalWidth, src: image.src, title: image.title })),
