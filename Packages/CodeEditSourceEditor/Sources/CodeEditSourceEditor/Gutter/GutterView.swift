@@ -78,6 +78,7 @@ public class GutterView: NSView {
     public var showFoldingRibbon: Bool = true {
         didSet {
             foldingRibbon.isHidden = !showFoldingRibbon
+            foldingRibbon.setEnabled(showFoldingRibbon)
         }
     }
 

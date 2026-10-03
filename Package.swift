@@ -11,7 +11,8 @@ let package = Package(
     targets: [
         .target(name: "DocumentCore"),
         .executableTarget(name: "Coflat", dependencies: ["DocumentCore", "CodeEditSourceEditor"]),
-        .testTarget(name: "DocumentCoreTests", dependencies: ["DocumentCore"])
+        .testTarget(name: "DocumentCoreTests", dependencies: ["DocumentCore"]),
+        .testTarget(name: "CodeEditorTests", dependencies: ["Coflat", "CodeEditSourceEditor", "DocumentCore"])
     ],
     swiftLanguageModes: [.v5]
 )

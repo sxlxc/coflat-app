@@ -41,7 +41,31 @@ extension TreeSitterClient {
             highlights.append(contentsOf: queryResult)
         }
 
-        return highlights
+        return state.primaryLayer.id == .markdown ? Self.resolveMarkdownOverlaps(highlights) : highlights
+    }
+
+    /// The range store accepts disjoint runs. Give the most specific captures
+    /// precedence, then retain the uncovered parts of enclosing headings/emphasis.
+    /// Later (injected) layers win ties against the block layer.
+    static func resolveMarkdownOverlaps(_ highlights: [HighlightRange]) -> [HighlightRange] {
+        let ordered = highlights.enumerated().sorted {
+            if $0.element.range.length != $1.element.range.length {
+                return $0.element.range.length < $1.element.range.length
+            }
+            return $0.offset > $1.offset
+        }
+        var covered = IndexSet()
+        var result: [HighlightRange] = []
+        for (_, highlight) in ordered {
+            var remainder = IndexSet(integersIn: highlight.range)
+            remainder.subtract(covered)
+            for range in remainder.rangeView {
+                result.append(HighlightRange(range: NSRange(range), capture: highlight.capture,
+                                             modifiers: highlight.modifiers))
+            }
+            covered.insert(integersIn: highlight.range)
+        }
+        return result.sorted { $0.range.location < $1.range.location }
     }
 
     /// Queries the given language layer for any highlights.

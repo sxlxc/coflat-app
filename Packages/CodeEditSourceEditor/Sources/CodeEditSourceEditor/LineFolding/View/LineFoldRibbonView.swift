@@ -32,6 +32,7 @@ class LineFoldRibbonView: NSView {
     static let width: CGFloat = 7.0
 
     var model: LineFoldModel?
+    private weak var controller: TextViewController?
 
     @Invalidating(.display)
     var hoveringFold: HoverAnimationDetails = .empty
@@ -80,13 +81,29 @@ class LineFoldRibbonView: NSView {
     }
 
     init(controller: TextViewController) {
+        self.controller = controller
         super.init(frame: .zero)
         layerContentsRedrawPolicy = .onSetNeedsDisplay
         clipsToBounds = false
-        self.model = LineFoldModel(
-            controller: controller,
-            foldView: self
-        )
+        setEnabled(controller.configuration.peripherals.showFoldingRibbon)
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        if enabled {
+            guard model == nil, let controller else { return }
+            model = LineFoldModel(controller: controller, foldView: self)
+        } else {
+            clearHoveredFold()
+            model?.stop()
+            model = nil
+            if let textView = controller?.textView {
+                let attachments = textView.layoutManager.attachments
+                for attachment in attachments.getAttachmentsOverlapping(textView.documentRange)
+                    where attachment.attachment is LineFoldPlaceholder {
+                    attachments.remove(atOffset: attachment.range.location)
+                }
+            }
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -178,6 +195,7 @@ class LineFoldRibbonView: NSView {
 
     /// Clears the current hovered fold. Does not animate.
     func clearHoveredFold() {
+        hoveringFold.timer?.invalidate()
         hoveringFold = .empty
         model?.clearEmphasis()
     }

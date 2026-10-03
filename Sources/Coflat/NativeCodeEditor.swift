@@ -12,6 +12,13 @@ final class NativeCodeEditor: NSObject, @preconcurrency TextViewCoordinator, @pr
     private var loading = false
     private var inputDelegate: NormalizedCodeInput?
     private var undoObservers: [NSObjectProtocol] = []
+    private var viewportObserver: NSObjectProtocol?
+    private var searchMatches: [NSRange] = []
+    private var activeSearchMatch: NSRange?
+    private var visibleSearchMatches: [NSRange] = []
+    private var visibleActiveSearchMatch: NSRange?
+    private var searchRefreshScheduled = false
+    private var disposed = false
 
     init(source: String, url: URL?, markdown: Bool) {
         super.init()
@@ -27,6 +34,11 @@ final class NativeCodeEditor: NSObject, @preconcurrency TextViewCoordinator, @pr
         let input = NormalizedCodeInput(delegate: controller)
         inputDelegate = input
         controller.textView.delegate = input
+        viewportObserver = NotificationCenter.default.addObserver(
+            forName: TextViewController.scrollPositionDidUpdateNotification, object: controller, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.scheduleSearchRefresh() }
+        }
         for name in [Notification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange, .NSUndoManagerDidCloseUndoGroup] {
             undoObservers.append(NotificationCenter.default.addObserver(forName: name, object: controller.textView.undoManager, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.selectionChanged?() }
@@ -115,24 +127,100 @@ final class NativeCodeEditor: NSObject, @preconcurrency TextViewCoordinator, @pr
     }
 
     func setSearchMatches(_ ranges: [NSRange]) {
-        let manager = controller.textView.emphasisManager
-        manager?.removeEmphases(for: "coflat.search.active")
-        manager?.replaceEmphases(ranges.map { Emphasis(range: $0, inactive: true) }, for: "coflat.search")
+        searchMatches = ranges
+        activeSearchMatch = nil
+        refreshSearchOverlays()
     }
 
     func selectSearchMatch(_ range: NSRange?) {
-        // Moving the caret only changes one overlay, not all search-result layers.
-        controller.textView.emphasisManager?.replaceEmphases(
-            range.map { [Emphasis(range: $0)] } ?? [], for: "coflat.search.active")
+        activeSearchMatch = range
+        refreshSearchOverlays()
+    }
+
+    private func scheduleSearchRefresh() {
+        guard !disposed, !searchMatches.isEmpty, !searchRefreshScheduled else { return }
+        searchRefreshScheduled = true
+        // Scrolling notifications can precede text layout. Coalesce them and create
+        // layers only after the new viewport has been laid out.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.disposed else { return }
+            self.searchRefreshScheduled = false
+            self.refreshSearchOverlays()
+        }
+    }
+
+    private func refreshSearchOverlays() {
+        guard !disposed else { return }
+        let textView = controller.textView!
+        var visible: [NSRange] = []
+        var active: NSRange?
+        if !searchMatches.isEmpty {
+            textView.layoutManager.layoutLines()
+            if let viewport = visibleSearchRange() {
+                // Search results are ordered and nonoverlapping. Visit only the
+                // matches intersecting the viewport, including multiline matches.
+                var low = 0, high = searchMatches.count
+                while low < high {
+                    let middle = (low + high) / 2
+                    if NSMaxRange(searchMatches[middle]) <= viewport.location { low = middle + 1 }
+                    else { high = middle }
+                }
+                for index in low..<searchMatches.count {
+                    let match = searchMatches[index]
+                    if match.location >= NSMaxRange(viewport) { break }
+                    guard let clipped = match.intersection(viewport), clipped.length > 0,
+                          textView.layoutManager.roundedPathForRange(clipped) != nil else { continue }
+                    visible.append(clipped)
+                    if match == activeSearchMatch { active = clipped }
+                }
+            }
+        }
+        let manager = textView.emphasisManager
+        if visible != visibleSearchMatches {
+            visibleSearchMatches = visible
+            manager?.replaceEmphases(visible.map { Emphasis(range: $0, inactive: true) }, for: "coflat.search")
+        }
+        if active != visibleActiveSearchMatch {
+            visibleActiveSearchMatch = active
+            manager?.replaceEmphases(active.map { [Emphasis(range: $0)] } ?? [], for: "coflat.search.active")
+        }
+    }
+
+    private func visibleSearchRange() -> NSRange? {
+        let textView = controller.textView!
+        let layout = textView.layoutManager!
+        let rect = textView.visibleRect
+        guard rect.width > 0, rect.height > 0 else { return nil }
+        // Use visual fragments, since a single wrapped logical line can contain
+        // thousands of matches outside the viewport.
+        func fragment(at y: CGFloat) -> NSRange? {
+            let y = min(max(0, y), max(0, layout.estimatedHeight().nextDown))
+            guard let line = layout.textLineForPosition(y),
+                  let fragment = line.data.lineFragments.getLine(atPosition: max(0, y - line.yPos)) else { return nil }
+            return NSRange(location: line.range.location + fragment.range.location, length: fragment.range.length)
+        }
+        guard let first = fragment(at: rect.minY), let last = fragment(at: rect.maxY) else { return nil }
+        return NSRange(location: first.location, length: max(0, NSMaxRange(last) - first.location))
+            .intersection(textView.documentRange)
     }
 
     func dispose() {
+        disposed = true
+        if let viewportObserver { NotificationCenter.default.removeObserver(viewportObserver) }
+        viewportObserver = nil
         undoObservers.forEach { NotificationCenter.default.removeObserver($0) }
         undoObservers.removeAll()
         changed = nil
         selectionChanged = nil
+        controller.configuration.peripherals.showFoldingRibbon = false
+        controller.textView.emphasisManager?.removeAllEmphases()
         controller.view.removeFromSuperview()
         controller.removeFromParent()
+    }
+
+    deinit {
+        if let viewportObserver { NotificationCenter.default.removeObserver(viewportObserver) }
+        undoObservers.forEach { NotificationCenter.default.removeObserver($0) }
     }
 
     private static var theme: EditorTheme {
@@ -157,7 +245,7 @@ private final class NormalizedCodeInput: @preconcurrency TextViewDelegate {
     private weak var delegate: TextViewDelegate?
     init(delegate: TextViewDelegate) { self.delegate = delegate }
     func textView(_ textView: TextView, shouldReplaceContentsIn range: NSRange, with string: String) -> Bool {
-        if string.contains("\r") {
+        if string.utf16.contains(13) {
             textView.replaceCharacters(in: range, with: string.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n"))
             return false
         }

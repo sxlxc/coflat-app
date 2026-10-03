@@ -228,7 +228,7 @@ final class NativeSearch: NSViewController, NSSearchFieldDelegate, NSTableViewDa
         renderStatus()
     }
 
-    func editorReady() { sendQuery() }
+    func editorReady() { sendQuery(selectMatch: false) }
     func sourceChanged() {
         if isSearching, owner?.isCodeMode == true { sendQuery(selectMatch: false) }
     }
@@ -287,7 +287,8 @@ final class NativeSearch: NSViewController, NSSearchFieldDelegate, NSTableViewDa
         }
         sourceSearch = nil
         let request: [String: Any] = ["generation": generation, "query": query,
-                                     "caseSensitive": caseSensitive, "wholeWord": wholeWord]
+                                     "caseSensitive": caseSensitive, "wholeWord": wholeWord,
+                                     "selectMatch": selectMatch]
         queryTask = Task { @MainActor [weak self, weak owner] in
             guard let owner else { return }
             do {

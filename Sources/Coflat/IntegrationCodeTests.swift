@@ -40,6 +40,7 @@ extension IntegrationTests {
         editor.nativeSearch.setQuery("edit")
         editor.nativeSearch.navigate(1)
         try await waitUntil { editor.nativeSearch.snapshot?.total == 2 }
+        native.select(NSRange(location: (native.text as NSString).range(of: "Heading").location + 1, length: 3))
         let sourceSelection = native.selection
         try await captureWindow(editor, name: "markdown-code-mode")
         try await editor.setCodeMode(false)
@@ -49,10 +50,23 @@ extension IntegrationTests {
         try await waitForScript(editor, "window.coflat.inspect().source === window.coflat.inspect().cstText")
         try await waitForScript(editor, "window.coflat.inspect().selection.from === \(sourceSelection.location) && window.coflat.inspect().selection.to === \(NSMaxRange(sourceSelection))")
         try await waitUntil { editor.nativeSearch.snapshot?.total == 2 }
+        try await waitForScript(editor, "window.coflat.inspect().selection.from === \(sourceSelection.location) && window.coflat.inspect().selection.to === \(NSMaxRange(sourceSelection))")
+        try require(editor.nativeSearch.snapshot?.activeIndex == -1, "Coflat search refresh preserves a transferred selection outside matches")
         try await save(document, to: file)
         try require(try Data(contentsOf: file) == document.mirror.buffer.data(), "Markdown saves after round-trip mode switching")
         try require(document.mirror.buffer.bom && document.mirror.buffer.endings.allSatisfy { $0 == "\r\n" }, "mode switching retains BOM and line endings")
         try await editor.setCodeMode(true)
+        try await waitUntil { editor.nativeSearch.snapshot?.total == 2 }
+        try require(editor.codeEditor?.selection == sourceSelection && editor.nativeSearch.snapshot?.activeIndex == -1,
+                    "Code search refresh preserves a transferred selection outside matches")
+        let caret = NSRange(location: sourceSelection.location + 1, length: 0)
+        editor.codeEditor?.select(caret)
+        try await editor.setCodeMode(false)
+        try await waitUntil { editor.isReady && editor.nativeSearch.snapshot?.total == 2 }
+        try await waitForScript(editor, "window.coflat.inspect().selection.from === \(caret.location) && window.coflat.inspect().selection.to === \(caret.location)")
+        try await editor.setCodeMode(true)
+        try await waitUntil { editor.nativeSearch.snapshot?.total == 2 }
+        try require(editor.codeEditor?.selection == caret, "search preserves a caret through both mode transitions")
         let codeCopy = folder.appendingPathComponent("dual-mode-copy.md")
         try await save(document, to: codeCopy, operation: .saveAsOperation)
         document.close()
@@ -67,12 +81,12 @@ extension IntegrationTests {
 
         let longFile = folder.appendingPathComponent("cursor-visibility.md")
         let prefix = String(repeating: "Paragraph with 中文 and 😀.\n\n", count: 150)
-        try Data((prefix + "# Cursor target\n\n*italic* and `code` and $x^2$.\n\n```swift\nlet value = 42\n```\n").utf8).write(to: longFile)
+        try Data((prefix + "# Cursor target *italic* and `code` and $x^2$\n\n**bold `nested`**\n\n```swift\nlet value = 42\n```\n").utf8).write(to: longFile)
         guard let longDocument = await app.load(longFile, workspace: folder, alongside: alongside),
               let longEditor = longDocument.editorController else { throw Failure(message: "Missing cursor fixture") }
         try await waitUntil { longEditor.isReady }
         // Insert a character so the public Coflat API places the caret at this distant position.
-        try await longEditor.call("window.coflat.insert('X', position)", arguments: ["position": prefix.utf16.count])
+        try await longEditor.call("window.coflat.insert('X', position)", arguments: ["position": prefix.utf16.count + 2])
         let position = try await longEditor.call("return window.coflat.inspect().selection.from") as? Int ?? 0
         try require(position >= prefix.utf16.count, "cursor fixture starts far down the Coflat document")
         try await longEditor.setCodeMode(true)
@@ -91,12 +105,63 @@ extension IntegrationTests {
         }
         try await waitUntil { hasSyntaxColor("$x^2$") && hasSyntaxColor("`code`") && hasSyntaxColor("let") }
         try require(true, "Pandoc math, inline code, and injected Swift receive syntax colors")
+        func color(_ token: String) -> NSColor? {
+            let offset = (longNative.text as NSString).range(of: token).location
+            return longNative.controller.textView.textStorage.attribute(.foregroundColor, at: offset, effectiveRange: nil) as? NSColor
+        }
+        try await waitUntil {
+            let storage = longNative.controller.textView.textStorage!
+            let italic = (longNative.text as NSString).range(of: "italic").location
+            let heading = (longNative.text as NSString).range(of: "Cursor target").location
+            guard let italicFont = storage.attribute(.font, at: italic, effectiveRange: nil) as? NSFont,
+                  let headingFont = storage.attribute(.font, at: heading, effectiveRange: nil) as? NSFont else { return false }
+            return color("code") == longNative.controller.theme.strings.color
+                && color("x^2") == longNative.controller.theme.strings.color
+                && color("nested") == longNative.controller.theme.strings.color
+                && NSFontManager.shared.traits(of: italicFont).contains(.italicFontMask)
+                && NSFontManager.shared.traits(of: headingFont).contains(.boldFontMask)
+        }
+        try require(true, "heading and strong captures retain inline code, math, and emphasis styles")
         let codeRange = (longNative.text as NSString).range(of: "`code`")
         longNative.insert("`updated`", range: codeRange)
         try await waitUntil { hasSyntaxColor("`updated`") && hasSyntaxColor("let") }
         try require(true, "Pandoc highlighting updates after native edits")
         try await captureWindow(longEditor, name: "pandoc-source-cursor")
         longDocument.close()
+
+        let searchFile = folder.appendingPathComponent("search-scroll.txt")
+        let searchSource = (1...1000).map { "needle row \($0)\n" }.joined()
+        try Data(searchSource.utf8).write(to: searchFile)
+        guard let searchDocument = await app.load(searchFile, workspace: folder, alongside: alongside),
+              let searchEditor = searchDocument.editorController, let searchNative = searchEditor.codeEditor else {
+            throw Failure(message: "Missing search scrolling fixture")
+        }
+        searchEditor.nativeSearch.setQuery("needle")
+        try await waitUntil { searchEditor.nativeSearch.snapshot?.total == 1000 }
+        let textView = searchNative.controller.textView!
+        let distant = NSRange(location: (searchSource as NSString).range(of: "needle row 901").location, length: 6)
+        let initialOverlays = textView.emphasisManager?.getEmphases(for: "coflat.search") ?? []
+        try require(!initialOverlays.isEmpty && initialOverlays.count < 100 && !initialOverlays.contains { $0.range == distant },
+                    "native search allocates overlays only for visible matches while retaining the complete count")
+        textView.scrollToRange(distant)
+        try await waitUntil {
+            guard textView.emphasisManager?.getEmphases(for: "coflat.search").contains(where: { $0.range == distant }) == true,
+                  let path = textView.layoutManager.roundedPathForRange(distant) else { return false }
+            return textView.layer?.sublayers?.contains(where: {
+                ($0 as? CAShapeLayer)?.path?.boundingBox == path.cgPath.boundingBox
+            }) == true
+        }
+        try require(searchEditor.nativeSearch.snapshot?.total == 1000 &&
+                    (textView.emphasisManager?.getEmphases(for: "coflat.search").count ?? 1000) < 100,
+                    "scrolling attaches the line 901 highlight without refreshing the query or allocating every match")
+        searchNative.insert(String(repeating: "needle ", count: 10000),
+                            range: NSRange(location: 0, length: searchNative.text.utf16.count))
+        searchNative.select(NSRange(location: 0, length: 0))
+        try await waitUntil { searchEditor.nativeSearch.snapshot?.total == 10000 }
+        let wrappedOverlays = textView.emphasisManager?.getEmphases(for: "coflat.search") ?? []
+        try require(!wrappedOverlays.isEmpty && wrappedOverlays.count < 1000,
+                    "search overlays are bounded by visible fragments of a long wrapped line")
+        searchDocument.close()
 
         let swift = folder.appendingPathComponent("highlight.swift")
         try Data("let value = 42 // comment\n".utf8).write(to: swift)

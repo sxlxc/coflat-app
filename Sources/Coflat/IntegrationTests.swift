@@ -577,9 +577,12 @@ enum IntegrationTests {
         controller.command("redo")
         try await controller.flush()
         let edited = document.mirror.buffer.text
-        native.insert("pasted\r\ntext\r", range: NSRange(location: 0, length: 0))
+        native.insert("pasted\r\ntext\r\n", range: NSRange(location: 0, length: 0))
         try await controller.flush()
-        try require(native.text.hasPrefix("pasted\ntext\n") && !native.text.contains("\r"), "native paste normalizes CRLF before recording edit coordinates")
+        try require(native.text.hasPrefix("pasted\ntext\n") && !native.text.utf16.contains(13), "native paste normalizes CRLF before recording edit coordinates")
+        try await save(document, to: file)
+        try require(try Data(contentsOf: file) == Data(("\u{feff}pasted\r\ntext\r\n" + edited.replacingOccurrences(of: "\n", with: "\r\n")).utf8),
+                    "saving a CRLF-only paste preserves exact bytes without doubled carriage returns")
         controller.command("undo")
         try require(native.text == edited, "normalized paste remains undoable")
         let copy = folder.appendingPathComponent("notes-copy.txt")

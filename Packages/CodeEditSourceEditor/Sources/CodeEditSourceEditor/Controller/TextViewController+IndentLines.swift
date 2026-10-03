@@ -9,109 +9,61 @@ import AppKit
 import CodeEditTextView
 
 extension TextViewController {
-    /// Handles indentation and unindentation for selected lines in the text view.
-    ///
-    /// This function modifies the indentation of the selected lines based on the current `indentOption`.
-    /// It handles both indenting (moving text to the right) and unindenting (moving text to the left), with the
-    /// behavior depending on whether `inwards` is `true` or `false`. It processes the `indentOption` to apply the
-    /// correct number of spaces or tabs.
-    ///
-    /// The function operates on **one-to-many selections**, where each selection can affect **one-to-many lines**.
-    /// Each of those lines will be modified accordingly.
-    ///
-    /// ```
-    /// +----------------------------+
-    /// | Selection 1                |
-    /// |                            |
-    /// | +------------------------+ |
-    /// | | Line 1 (Modified)      | |
-    /// | +------------------------+ |
-    /// | +------------------------+ |
-    /// | | Line 2 (Modified)      | |
-    /// | +------------------------+ |
-    /// +----------------------------+
-    ///
-    /// +----------------------------+
-    /// | Selection 2                |
-    /// |                            |
-    /// | +------------------------+ |
-    /// | | Line 1 (Modified)      | |
-    /// | +------------------------+ |
-    /// | +------------------------+ |
-    /// | | Line 2 (Modified)      | |
-    /// | +------------------------+ |
-    /// +----------------------------+
-    /// ```
-    ///
-    /// **Selection Updates**:
-    /// The method will not update the selection (and its highlighting) until all lines for the given selection
-    /// have been processed. This ensures that the selection updates are only applied after all indentations
-    /// are completed, preventing issues where the selection might be updated incrementally during the processing
-    /// of multiple lines.
-    ///
-    /// - Parameter inwards: A `Bool` flag indicating whether to outdent (default is `false`).
-    ///   - If `inwards` is `true`, the text will be unindented.
-    ///   - If `inwards` is `false`, the text will be indented.
-    ///
-    /// - Note: This function assumes that the document is formatted according to the selected indentation option.
-    ///   It will not indent a tab character if spaces are selected, and vice versa. Ensure that the document is
-    ///   properly formatted before invoking this function.
-    ///
-    /// - Important: This method operates on the current selections in the `textView`. It performs a reverse iteration
-    ///   over the text selections, ensuring that edits do not affect the later selections.
-
+    /// Indents each selected line once and maps all selection endpoints through the
+    /// actual edits. Short indentation and unindented lines remove only what exists.
     public func handleIndent(inwards: Bool = false) {
-        guard !cursorPositions.isEmpty else { return }
+        guard textView.isEditable, !cursorPositions.isEmpty else { return }
+        let selections = textView.selectionManager.textSelections
+        var ranges = selections.map(\.range)
+        var lineIndexes = IndexSet()
+        for range in ranges {
+            if let lines = getOverlappingLines(for: range) {
+                lineIndexes.insert(integersIn: lines.lowerBound..<(lines.upperBound + 1))
+            }
+        }
+
+        let indentation = configuration.behavior.indentOption.stringValue
+        var edits: [(range: NSRange, text: String)] = []
+        for index in lineIndexes {
+            guard let line = textView.layoutManager.textLineForIndex(index) else { continue }
+            if inwards {
+                guard let content = textView.textStorage.substring(from: line.range) else { continue }
+                let count = configuration.behavior.indentOption == .tab
+                    ? (content.first == "\t" ? 1 : 0)
+                    : countLeadingSpacesUpTo(line: content, maxCount: indentation.utf16.count)
+                if count > 0 {
+                    edits.append((NSRange(location: line.range.location, length: count), ""))
+                }
+            } else if !indentation.isEmpty {
+                edits.append((NSRange(location: line.range.location, length: 0), indentation))
+            }
+        }
+        guard !edits.isEmpty else { return }
 
         textView.undoManager?.beginUndoGrouping()
-        var selectionIndex = 0
-        textView.editSelections { textView, selection in
-            // get lineindex, i.e line-numbers+1
-            guard let lineIndexes = getOverlappingLines(for: selection.range) else { return }
-
-            adjustIndentation(lineIndexes: lineIndexes, inwards: inwards)
-
-            updateSelection(
-                selection: selection,
-                textSelectionCount: textView.selectionManager.textSelections.count,
-                inwards: inwards,
-                lineCount: lineIndexes.count,
-                selectionIndex: selectionIndex
-            )
-
-            selectionIndex += 1
+        defer { textView.undoManager?.endUndoGrouping() }
+        // Work backwards so every edit still uses its original document coordinates.
+        for edit in edits.reversed() {
+            let oldLength = textView.textStorage.length
+            textView.replaceCharacters(in: edit.range, with: edit.text, skipUpdateSelection: true)
+            let delta = textView.textStorage.length - oldLength
+            guard delta != 0 else { continue } // A delegate may reject the edit.
+            func mapped(_ offset: Int, moveAtInsertion: Bool) -> Int {
+                if edit.range.length == 0 {
+                    return offset > edit.range.location || (offset == edit.range.location && moveAtInsertion)
+                        ? offset + delta : offset
+                }
+                if offset <= edit.range.location { return offset }
+                return max(edit.range.location, offset + delta)
+            }
+            ranges = ranges.map { range in
+                let start = mapped(range.location, moveAtInsertion: true)
+                let end = mapped(NSMaxRange(range), moveAtInsertion: range.length == 0)
+                return NSRange(location: start, length: max(0, end - start))
+            }
         }
-        textView.undoManager?.endUndoGrouping()
-    }
-
-    private func updateSelection(
-        selection: TextSelectionManager.TextSelection,
-        textSelectionCount: Int,
-        inwards: Bool,
-        lineCount: Int,
-        selectionIndex: Int
-    ) {
-        let sectionModifier = calculateSelectionIndentationAdjustment(
-            textSelectionCount: textSelectionCount,
-            selectionIndex: selectionIndex,
-            lineCount: lineCount
-        )
-
-        let charCount = configuration.behavior.indentOption.charCount
-
-        selection.range.location += inwards ? -charCount * sectionModifier : charCount * sectionModifier
-        if lineCount > 1 {
-            let ammount = charCount * (lineCount - 1)
-            selection.range.length += inwards ? -ammount : ammount
-        }
-    }
-
-    private func calculateSelectionIndentationAdjustment(
-        textSelectionCount: Int,
-        selectionIndex: Int,
-        lineCount: Int
-    ) -> Int {
-        return 1 + ((textSelectionCount - selectionIndex) - 1) * lineCount
+        for (selection, range) in zip(selections, ranges) { selection.range = range }
+        textView.selectionManager.notifyAfterEdit(force: true)
     }
 
     /// This method is used to handle tabs appropriately when multiple lines are selected,
@@ -158,84 +110,17 @@ extension TextViewController {
 
         // If we've selected up to the start of a line (just over the newline character), the layout manager tells us
         // we've selected the next line. However, we aren't overlapping the *text line* with that range, so we
-        // decrement it if it's not the end of the document
+        // decrement it, including an empty final line.
         var endLineIndex = endLineInfo.index
-        if endLineInfo.range.lowerBound == range.upperBound
-            && endLineInfo.index != textView.layoutManager.lineCount - 1 {
+        if range.length > 0 && endLineInfo.range.lowerBound == range.upperBound {
             endLineIndex -= 1
         }
 
         return startLineInfo.index...endLineIndex
     }
 
-    private func adjustIndentation(lineIndexes: ClosedRange<Int>, inwards: Bool) {
-        let indentationChars: String = configuration.behavior.indentOption.stringValue
-        for lineIndex in lineIndexes {
-            adjustIndentation(
-                lineIndex: lineIndex,
-                indentationChars: indentationChars,
-                inwards: inwards
-            )
-        }
-    }
-
-    private func adjustIndentation(lineIndex: Int, indentationChars: String, inwards: Bool) {
-        guard let lineInfo = textView.layoutManager.textLineForIndex(lineIndex) else { return }
-
-        if inwards {
-            if configuration.behavior.indentOption != .tab {
-                removeLeadingSpaces(lineInfo: lineInfo, spaceCount: indentationChars.count)
-            } else {
-                removeLeadingTab(lineInfo: lineInfo)
-            }
-        } else {
-            addIndentation(lineInfo: lineInfo, indentationChars: indentationChars)
-        }
-    }
-
-    private func addIndentation(
-        lineInfo: TextLineStorage<TextLine>.TextLinePosition,
-        indentationChars: String
-    ) {
-        textView.replaceCharacters(
-            in: NSRange(location: lineInfo.range.lowerBound, length: 0),
-            with: indentationChars,
-            skipUpdateSelection: true
-        )
-    }
-
-    private func removeLeadingSpaces(
-        lineInfo: TextLineStorage<TextLine>.TextLinePosition,
-        spaceCount: Int
-    ) {
-        guard let lineContent = textView.textStorage.substring(from: lineInfo.range) else { return }
-
-        let removeSpacesCount = countLeadingSpacesUpTo(line: lineContent, maxCount: spaceCount)
-
-        guard removeSpacesCount > 0 else { return }
-
-        textView.replaceCharacters(
-            in: NSRange(location: lineInfo.range.lowerBound, length: removeSpacesCount),
-            with: "",
-            skipUpdateSelection: true
-        )
-    }
-
-    private func removeLeadingTab(lineInfo: TextLineStorage<TextLine>.TextLinePosition) {
-        guard let lineContent = textView.textStorage.substring(from: lineInfo.range) else {
-            return
-        }
-
-        if lineContent.first == "\t" {
-            textView.replaceCharacters(
-                in: NSRange(location: lineInfo.range.lowerBound, length: 1),
-                with: "",
-                skipUpdateSelection: true
-            )
-        }
-    }
-
     func countLeadingSpacesUpTo(line: String, maxCount: Int) -> Int {
+        guard maxCount > 0 else { return 0 }
         var count = 0
         for char in line {
             if char == " " {

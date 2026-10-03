@@ -20,6 +20,7 @@ actor LineFoldCalculator {
 
     private var valueStreamContinuation: AsyncStream<LineFoldStorage>.Continuation
     private var textChangedTask: Task<Void, Never>?
+    private var stopped = false
 
     /// Create a new calculator object that listens to a given stream for text changes.
     /// - Parameters:
@@ -34,20 +35,32 @@ actor LineFoldCalculator {
         // This could be grabbed from the controller, but Swift 6 doesn't like that (concurrency safety)
         self.foldProvider = foldProvider
         self.controller = controller
-        (valueStream, valueStreamContinuation) = AsyncStream<LineFoldStorage>.makeStream()
-        Task { await listenToTextChanges(textChangedStream: textChangedStream) }
+        (valueStream, valueStreamContinuation) = AsyncStream<LineFoldStorage>.makeStream(
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        Task { [weak self] in await self?.listenToTextChanges(textChangedStream: textChangedStream) }
     }
 
     deinit {
         textChangedTask?.cancel()
+        valueStreamContinuation.finish()
+    }
+
+    func stop() {
+        stopped = true
+        textChangedTask?.cancel()
+        textChangedTask = nil
+        valueStreamContinuation.finish()
     }
 
     /// Sets up an attached task to listen to values on a stream of text changes.
     /// - Parameter textChangedStream: A stream of text changes.
     private func listenToTextChanges(textChangedStream: AsyncStream<Void>) {
-        textChangedTask = Task {
+        guard !stopped else { return }
+        textChangedTask = Task { [weak self] in
             for await _ in textChangedStream {
-                await buildFoldsForDocument()
+                guard !Task.isCancelled else { break }
+                await self?.buildFoldsForDocument()
             }
         }
     }
@@ -57,7 +70,8 @@ actor LineFoldCalculator {
     /// For each line in the document, find the indentation level using the ``levelProvider``. At each line, if the
     /// indent increases from the previous line, we start a new fold. If it decreases we end the fold we were in.
     private func buildFoldsForDocument() async {
-        guard let controller = self.controller, let foldProvider = self.foldProvider else { return }
+        guard !stopped, !Task.isCancelled,
+              let controller = self.controller, let foldProvider = self.foldProvider else { return }
         let documentRange = await controller.textView.documentRange
         var foldCache: [LineFoldStorage.RawFold] = []
         // Depth: Open range
@@ -70,6 +84,7 @@ actor LineFoldCalculator {
         )
 
         for await lineChunk in lineIterator {
+            guard !Task.isCancelled else { return }
             for lineInfo in lineChunk {
                 // Start a new fold, going deeper to a new depth.
                 if lineInfo.depth > currentDepth {
@@ -105,6 +120,7 @@ actor LineFoldCalculator {
             )
         }
 
+        guard !Task.isCancelled else { return }
         await yieldNewStorage(newFolds: foldCache, controller: controller, documentRange: documentRange)
     }
 
@@ -134,7 +150,7 @@ actor LineFoldCalculator {
             folds: newFolds.sorted(by: { $0.range.lowerBound < $1.range.lowerBound }),
             collapsedRanges: Set(attachments)
         )
-        valueStreamContinuation.yield(storage)
+        if !stopped, !Task.isCancelled { valueStreamContinuation.yield(storage) }
     }
 
     /// Asynchronously gets more line information from the fold provider.
@@ -163,6 +179,7 @@ actor LineFoldCalculator {
         }
 
         mutating func next() -> [LineFoldProviderLineInfo]? {
+            guard !Task.isCancelled else { return nil }
             var results: [LineFoldProviderLineInfo] = []
             var count = 0
             var previousDepth: Int = previousDepth

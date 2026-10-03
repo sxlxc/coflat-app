@@ -10,6 +10,7 @@ export interface SearchOptions {
 
 export interface SearchRequest extends SearchOptions {
   readonly generation: number;
+  readonly selectMatch?: boolean;
 }
 
 export interface SearchState {
@@ -114,7 +115,7 @@ export class DocumentSearch {
     this.request = request;
     if (request.query) this.view.dom.dataset.appSearch = "true";
     else delete this.view.dom.dataset.appSearch;
-    this.invalidate(true);
+    this.invalidate(request.selectMatch ?? true);
     this.view.dispatch({ effects: refreshSearch.of(null) });
   }
 
