@@ -17,6 +17,8 @@ open build/Coflat.app
 
 The build refreshes Coflat's public distribution, bundles its exported editor/styles and runtime peers, compiles an optimized Swift executable, generates the app icon, collects license notices, and ad-hoc signs `build/Coflat.app`. You can move that app to another folder on this Mac. It does not require full Xcode or a developer signing account.
 
+Native compilation, the web pipeline, and icon generation run in parallel. SwiftPM also parallelizes compilation using its default job count for the machine and reuses `.build` outputs on subsequent builds. The web pipeline refreshes the sibling distribution before typechecking and bundling the app. The icon is cached in `.build/Coflat.icns` and regenerated when `scripts/icon.swift` changes or the cached file is removed. Packaging and signing wait for all build steps to succeed.
+
 The frontend resolves `@chaoxu/coflat` to the sibling's **public `dist` entrypoints**, using Vite aliases and a TypeScript path mapping. It never imports Coflat's private editor/parser sources. Runtime peers are deduplicated in the app bundle. The sibling's lockfile pins its bundled parser and KaTeX patch; this project's lockfile pins the host and external peers.
 
 ## Use

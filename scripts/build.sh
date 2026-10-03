@@ -3,13 +3,32 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 if [[ ! -d node_modules ]]; then bun install --frozen-lockfile; fi
+
+# Native compilation and icon generation are independent of the web pipeline.
+# Drain background work on failures too; never package partial outputs.
+trap 'wait' EXIT
+# Distributed grammar binaries do not ship their original debug object files.
+# A release app needs no dSYM; keep debug builds fully symbolicated.
+swift build -c release -debug-info-format none &
+native_pid=$!
+ICON="$ROOT/.build/Coflat.icns"
+(
+    if [[ ! -f "$ICON" || scripts/icon.swift -nt "$ICON" ]]; then
+        swift scripts/icon.swift "$ROOT/.build/Coflat.iconset"
+        iconutil -c icns "$ROOT/.build/Coflat.iconset" -o "$ROOT/.build/Coflat.tmp.icns"
+        mv "$ROOT/.build/Coflat.tmp.icns" "$ICON"
+    fi
+) &
+icon_pid=$!
+
 # Refresh the sibling's public build; never bundle its private source entrypoints.
 (cd ../coflat && if [[ ! -d node_modules ]]; then bun install --frozen-lockfile; fi && bun run build)
 bun run typecheck
 bun run build:web
-# Distributed grammar binaries do not ship their original debug object files.
-# A release app needs no dSYM; keep debug builds fully symbolicated.
-swift build -c release -debug-info-format none
+wait "$native_pid"
+wait "$icon_pid"
+trap - EXIT
+
 APP="$ROOT/build/Coflat.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 BIN_DIR="$(swift build -c release --show-bin-path)"
@@ -25,8 +44,7 @@ cp Resources/Info.plist "$APP/Contents/Info.plist"
 rm -rf "$APP/Contents/Resources/Web"
 cp -R web-dist "$APP/Contents/Resources/Web"
 cp ../coflat/LICENSE "$APP/Contents/Resources/Coflat-LICENSE"
-swift scripts/icon.swift "$ROOT/.build/Coflat.iconset"
-iconutil -c icns "$ROOT/.build/Coflat.iconset" -o "$APP/Contents/Resources/Coflat.icns"
+cp "$ICON" "$APP/Contents/Resources/Coflat.icns"
 bun scripts/licenses.ts "$APP/Contents/Resources/Third-Party-Notices.txt"
 codesign --force --sign - --timestamp=none "$APP"
 codesign --verify --strict "$APP"

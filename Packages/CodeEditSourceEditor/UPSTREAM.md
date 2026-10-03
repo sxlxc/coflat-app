@@ -6,6 +6,7 @@ The local manifest omits the unused CodeEditSymbols import/dependency and develo
 PandocMarkdown and PandocMarkdownInline contain the generated C parsers/scanners and Tree-sitter headers from `sxlxc/pandocmd-languageserver` at `54f8664e24a9656cb7aed24560b567f9fa3683a2`, `vendor/tree-sitter-pandoc-markdown` (MIT; Pandoc-LICENSE). Queries are from `sxlxc/zed-pandoc-markdown` at `5529bd8ddb52572db3a108db03d00af98c5678ff` (MIT; Zed-Pandoc-LICENSE).
 
 Local editor changes:
+- The manifest declares the `_RopeModule` dependency used by range storage and line folding directly, rather than relying on CodeEditTextView to pull in all of Swift Collections.
 - PandocLanguage resolves Markdown block/inline parsers and bundled queries.
 - TreeSitterState resolves the Pandoc inline injection name.
 - CaptureName and EditorTheme style markup captures; block heading styles remain beneath inline styles in TreeSitterClient+Highlight. TreeSitterClient orders outer captures before delimiters at the same offset so overlapping delimiter captures cannot discard emphasis.

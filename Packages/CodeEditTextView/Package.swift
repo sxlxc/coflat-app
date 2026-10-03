@@ -11,7 +11,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "CodeEditTextView", dependencies: [
-            "TextStory", .product(name: "Collections", package: "swift-collections"), "CodeEditTextViewObjC"
+            "TextStory", .product(name: "DequeModule", package: "swift-collections"), "CodeEditTextViewObjC"
         ]),
         .target(name: "CodeEditTextViewObjC", publicHeadersPath: "include")
     ]
