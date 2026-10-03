@@ -7,7 +7,9 @@ if [[ ! -d node_modules ]]; then bun install --frozen-lockfile; fi
 (cd ../coflat && if [[ ! -d node_modules ]]; then bun install --frozen-lockfile; fi && bun run build)
 bun run typecheck
 bun run build:web
-swift build -c release
+# Distributed grammar binaries do not ship their original debug object files.
+# A release app needs no dSYM; keep debug builds fully symbolicated.
+swift build -c release -debug-info-format none
 APP="$ROOT/build/Coflat.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 BIN_DIR="$(swift build -c release --show-bin-path)"

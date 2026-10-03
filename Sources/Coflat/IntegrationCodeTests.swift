@@ -17,6 +17,16 @@ extension IntegrationTests {
         guard let native = editor.codeEditor else { throw Failure(message: "Missing Code mode") }
         try require(native.text.hasPrefix("Web edit\n") && document.isDocumentEdited, "mode switch retains pending Coflat edits and dirty state")
         try require(native.controller.language == .markdown, "Markdown Code mode selects the Markdown grammar")
+        try await waitUntil {
+            let storage = native.controller.textView.textStorage!
+            let heading = (native.text as NSString).range(of: "Heading").location
+            let bold = (native.text as NSString).range(of: "bold").location
+            let headingFont = storage.attribute(.font, at: heading, effectiveRange: nil) as? NSFont
+            let boldFont = storage.attribute(.font, at: bold, effectiveRange: nil) as? NSFont
+            return headingFont.map { NSFontManager.shared.weight(of: $0) > NSFontManager.shared.weight(of: native.controller.font) } == true
+                && boldFont.map { NSFontManager.shared.weight(of: $0) > NSFontManager.shared.weight(of: native.controller.font) } == true
+        }
+        try require(true, "Pandoc headings and inline strong emphasis receive native syntax styles")
         native.insert("Native edit\n", range: NSRange(location: 0, length: 0))
         editor.command("undo")
         try require(!native.text.hasPrefix("Native"), "Code mode supports native undo")
@@ -54,6 +64,39 @@ extension IntegrationTests {
         try await waitUntil { reopenedEditor.isReady }
         try await waitForScript(reopenedEditor, "window.coflat.inspect().source === window.coflat.inspect().cstText")
         reopened.close()
+
+        let longFile = folder.appendingPathComponent("cursor-visibility.md")
+        let prefix = String(repeating: "Paragraph with 中文 and 😀.\n\n", count: 150)
+        try Data((prefix + "# Cursor target\n\n*italic* and `code` and $x^2$.\n\n```swift\nlet value = 42\n```\n").utf8).write(to: longFile)
+        guard let longDocument = await app.load(longFile, workspace: folder, alongside: alongside),
+              let longEditor = longDocument.editorController else { throw Failure(message: "Missing cursor fixture") }
+        try await waitUntil { longEditor.isReady }
+        // Insert a character so the public Coflat API places the caret at this distant position.
+        try await longEditor.call("window.coflat.insert('X', position)", arguments: ["position": prefix.utf16.count])
+        let position = try await longEditor.call("return window.coflat.inspect().selection.from") as? Int ?? 0
+        try require(position >= prefix.utf16.count, "cursor fixture starts far down the Coflat document")
+        try await longEditor.setCodeMode(true)
+        guard let longNative = longEditor.codeEditor else { throw Failure(message: "Missing long source editor") }
+        try await waitUntil {
+            let textView = longNative.controller.textView!
+            guard let rect = textView.layoutManager.rectForOffset(longNative.selection.location) else { return false }
+            return textView.visibleRect.contains(NSPoint(x: rect.midX, y: rect.midY)) && textView.visibleRect.minY > 0
+        }
+        try require(longNative.selection.location == position, "switching to Code preserves and reveals the distant cursor")
+        func hasSyntaxColor(_ token: String) -> Bool {
+            let range = (longNative.text as NSString).range(of: token)
+            guard range.location != NSNotFound,
+                  let color = longNative.controller.textView.textStorage?.attribute(.foregroundColor, at: range.location, effectiveRange: nil) as? NSColor else { return false }
+            return color != longNative.controller.theme.text.color
+        }
+        try await waitUntil { hasSyntaxColor("$x^2$") && hasSyntaxColor("`code`") && hasSyntaxColor("let") }
+        try require(true, "Pandoc math, inline code, and injected Swift receive syntax colors")
+        let codeRange = (longNative.text as NSString).range(of: "`code`")
+        longNative.insert("`updated`", range: codeRange)
+        try await waitUntil { hasSyntaxColor("`updated`") && hasSyntaxColor("let") }
+        try require(true, "Pandoc highlighting updates after native edits")
+        try await captureWindow(longEditor, name: "pandoc-source-cursor")
+        longDocument.close()
 
         let swift = folder.appendingPathComponent("highlight.swift")
         try Data("let value = 42 // comment\n".utf8).write(to: swift)

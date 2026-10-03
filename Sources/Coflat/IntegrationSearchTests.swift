@@ -100,6 +100,7 @@ extension IntegrationTests {
                 isARepeat: false, keyCode: 36) { table.keyDown(with: enter) }
             if let native = controller.codeEditor {
                 try await waitUntil { window.firstResponder === native.controller.textView }
+                try require(true, "native result Return restores editor focus")
                 if let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                     context: nil, characters: "f", charactersIgnoringModifiers: "f", isARepeat: false, keyCode: 3) {

@@ -23,6 +23,9 @@ async function visit(path: string): Promise<void> {
 await visit("../coflat");
 // Coflat's parser and math dependencies are bundled in its public distribution.
 for (const name of ["katex", "pandocmd-cst", "@lezer/common", "@codemirror/legacy-modes"]) await visit(join("../coflat/node_modules", name));
+for (const name of ["LICENSE", "Pandoc-LICENSE", "Zed-Pandoc-LICENSE"]) {
+  notices.push(`CodeEditSourceEditor / Pandoc Markdown (${name})\n${await readFile(join("Packages/CodeEditSourceEditor", name), "utf8")}`);
+}
 // Record the pinned native packages alongside the bundled JavaScript notices.
 const pins = JSON.parse(await readFile("Package.resolved", "utf8")) as {
   pins: { identity: string; location: string; state: { revision: string; version?: string } }[];

@@ -73,10 +73,24 @@ final class NativeCodeEditor: NSObject, @preconcurrency TextViewCoordinator, @pr
     func select(_ range: NSRange) {
         let count = controller.textView.textStorage.length
         let start = min(max(0, range.location), count)
-        controller.setCursorPositions([.init(range: NSRange(location: start, length: min(range.length, count - start)))], scrollToVisible: true)
+        controller.setCursorPositions([.init(range: NSRange(location: start, length: min(range.length, count - start)))])
+        revealSelection()
+        // AppKit finishes mounting/resizing a new editor on the next run-loop turn.
+        DispatchQueue.main.async { [weak self] in self?.revealSelection() }
     }
 
-    func focus() { view.window?.makeFirstResponder(controller.textView) }
+    func focus() {
+        view.window?.contentView?.layoutSubtreeIfNeeded()
+        view.window?.makeFirstResponder(controller.textView)
+        revealSelection()
+    }
+
+    private func revealSelection() {
+        guard view.window != nil else { return }
+        view.window?.contentView?.layoutSubtreeIfNeeded()
+        controller.textView.scrollToRange(selection)
+        controller.textView.scrollSelectionToVisible()
+    }
     func setEditable(_ value: Bool) { controller.configuration.behavior.isEditable = value }
     func updateAppearance() {
         view.effectiveAppearance.performAsCurrentDrawingAppearance {

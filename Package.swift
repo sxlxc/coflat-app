@@ -6,9 +6,7 @@ let package = Package(
     platforms: [.macOS("27.0")],
     products: [.executable(name: "Coflat", targets: ["Coflat"])],
     dependencies: [
-        .package(path: "Packages/CodeEditSymbols"),
-        .package(url: "https://github.com/CodeEditApp/CodeEditSourceEditor.git",
-                 revision: "1fa4d3c3ffba007482111466cb9721416f97ae00")
+        .package(path: "Packages/CodeEditSourceEditor")
     ],
     targets: [
         .target(name: "DocumentCore"),

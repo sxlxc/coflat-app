@@ -697,8 +697,9 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
             }
         }
         editor.selectionChanged = { [weak self] in self?.updateCodeStatus() }
-        editor.select(selection ?? NSRange(location: markdown.position, length: 0))
         webView.isHidden = true
+        editorHost.layoutSubtreeIfNeeded()
+        editor.select(selection ?? NSRange(location: markdown.position, length: 0))
         recoveryBar.isHidden = true
         codeNotice.isHidden = codeNotices.isEmpty
         editor.updateAppearance()
