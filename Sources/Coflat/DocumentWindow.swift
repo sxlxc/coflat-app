@@ -29,7 +29,7 @@ class DocumentWindow: NSWindow {
         guard var hit = frame.hitTest(point) else { return false }
         // Preserve native controls and tabs, including nested views inside them.
         while true {
-            if !hit.mouseDownCanMoveWindow { return false }
+            if hit is NSSegmentedControl || !hit.mouseDownCanMoveWindow { return false }
             guard let parent = hit.superview else { break }
             hit = parent
         }

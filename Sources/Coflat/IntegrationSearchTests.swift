@@ -15,6 +15,11 @@ extension IntegrationTests {
             try await waitUntil { controller.isReady }
             window.makeKeyAndOrderFront(nil)
             let search = controller.nativeSearch
+            func selection() async throws -> NSRange {
+                if let native = controller.codeEditor { return native.selection }
+                let value = try await controller.call("return window.coflat.inspect().selection") as? [String: Int]
+                return NSRange(location: value?["from"] ?? 0, length: (value?["to"] ?? 0) - (value?["from"] ?? 0))
+            }
             func waitForQuery(_ query: String, total: Int? = nil) async throws {
                 do {
                     try await waitUntil { search.query == query && (total == nil || search.snapshot?.total == total) }
@@ -33,15 +38,17 @@ extension IntegrationTests {
             try require(controller.sidebarVisible && controller.fileSidebarVisible == sidebarWasVisible,
                         "\(suffix): results reveal the sidebar without changing persisted file visibility")
             try require(search.fieldEditor != nil, "\(suffix): live search retains native input focus")
-            try await waitForScript(controller, "document.querySelector('.cm-search') === null && document.querySelector('.app-search-match-active') !== null")
+            if !controller.isCodeMode {
+                try await waitForScript(controller, "document.querySelector('.cm-search') === null && document.querySelector('.app-search-match-active') !== null")
+            }
             if suffix == "md" {
                 try await waitForScript(controller, "document.querySelector('.cm-content').textContent.includes('title: Hidden needle')")
                 try require(true, "search reveals matching source inside collapsed YAML")
             }
-            let selected = try await controller.call("return window.coflat.inspect().selection") as? [String: Int]
+            let selected = try await selection()
             controller.command("selectAll")
             try require(search.fieldEditor?.selectedRange().length == 6, "\(suffix): Select All targets native query text")
-            let afterSelectAll = try await controller.call("return window.coflat.inspect().selection") as? [String: Int]
+            let afterSelectAll = try await selection()
             try require(selected == afterSelectAll, "\(suffix): native Select All does not change the document selection")
             search.fieldEditor?.breakUndoCoalescing()
             search.fieldEditor?.insertText("x", replacementRange: NSRange(location: 6, length: 0))
@@ -91,10 +98,18 @@ extension IntegrationTests {
             if let enter = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
                 windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
                 isARepeat: false, keyCode: 36) { table.keyDown(with: enter) }
-            try await waitForScript(controller, "document.querySelector('.cm-content') === document.activeElement")
-            try await controller.call("document.querySelector('.cm-content').dispatchEvent(new KeyboardEvent('keydown', {key:'f', code:'KeyF', metaKey:true, bubbles:true, cancelable:true}))")
+            if let native = controller.codeEditor {
+                try await waitUntil { window.firstResponder === native.controller.textView }
+                if let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, characters: "f", charactersIgnoringModifiers: "f", isARepeat: false, keyCode: 3) {
+                    NSApp.postEvent(event, atStart: false)
+                }
+            } else {
+                try await waitForScript(controller, "document.querySelector('.cm-content') === document.activeElement")
+                try await controller.call("document.querySelector('.cm-content').dispatchEvent(new KeyboardEvent('keydown', {key:'f', code:'KeyF', metaKey:true, bubbles:true, cancelable:true}))")
+            }
             try await waitUntil { search.fieldEditor != nil }
-            try await waitForScript(controller, "document.querySelector('.cm-search') === null")
             try require(true, "\(suffix): editor Command-F routes to native Find")
 
             search.setQuery("alpha")
@@ -114,21 +129,30 @@ extension IntegrationTests {
             search.setQuery("absent-query")
             search.activate(3, snapshot: old)
             try await waitUntil { search.snapshot?.total == 0 && search.snapshot?.pending == false }
-            try await waitForScript(controller, "document.querySelector('.app-search-match') === null")
+            if !controller.isCodeMode { try await waitForScript(controller, "document.querySelector('.app-search-match') === null") }
             search.setQuery("😀")
             try await waitUntil { search.snapshot?.total == 1 }
-            let unicode = try await controller.call("const s = window.coflat.inspect(); return s.source.slice(s.selection.from, s.selection.to)") as? String
+            let unicode = (document.mirror.buffer.text as NSString).substring(with: try await selection())
             try require(unicode == "😀", "\(suffix): native results select exact UTF-16 Unicode ranges")
 
             search.setQuery("needle")
             try await waitUntil { search.snapshot?.total == 6 }
             guard let beforeEdit = search.snapshot else { throw Failure(message: "Missing results before edit") }
-            try await controller.call("window.coflat.insert('needle ', 0)")
-            let stale = try await controller.call("return window.coflat.selectSearch(3, generation, version)",
-                arguments: ["generation": beforeEdit.generation, "version": beforeEdit.version]) as? Bool
-            try require(stale == false, "\(suffix): editing immediately invalidates stale result activation")
+            if let native = controller.codeEditor {
+                native.insert("needle ", range: NSRange(location: 0, length: 0))
+                let before = native.selection
+                search.activate(3, snapshot: beforeEdit)
+                try require(native.selection == before, "native editing immediately invalidates stale result activation")
+            } else {
+                try await controller.call("window.coflat.insert('needle ', 0)")
+                let stale = try await controller.call("return window.coflat.selectSearch(3, generation, version)",
+                    arguments: ["generation": beforeEdit.generation, "version": beforeEdit.version]) as? Bool
+                try require(stale == false, "Coflat editing immediately invalidates stale result activation")
+            }
             try await waitUntil { search.snapshot?.total == 7 && search.snapshot?.pending == false }
-            try await controller.call("window.coflat.command('undo')")
+            // Undo the document edit while the search field still owns focus.
+            if let native = controller.codeEditor { native.command("undo") }
+            else { try await controller.call("window.coflat.command('undo')") }
             try await waitUntil { search.snapshot?.total == 6 && search.snapshot?.pending == false }
             try await controller.flush()
             try require(document.mirror.buffer.text == source && !document.isDocumentEdited,
@@ -149,7 +173,7 @@ extension IntegrationTests {
             }
             for (appearance, name) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
                 window.appearance = NSAppearance(named: appearance)
-                try await waitForScript(controller, "document.documentElement.dataset.theme === '\(name)'")
+                if !controller.isCodeMode { try await waitForScript(controller, "document.documentElement.dataset.theme === '\(name)'") }
                 try await captureWindow(controller, name: "search-\(suffix)-\(name)")
             }
             window.appearance = nil
@@ -162,7 +186,8 @@ extension IntegrationTests {
                 _ = search.control(search.field, textView: fieldEditor, doCommandBy: #selector(NSResponder.cancelOperation(_:)))
             }
             try await waitUntil { !search.isSearching }
-            try await waitForScript(controller, "document.querySelector('.app-search-match') === null && document.querySelector('.cm-content') === document.activeElement")
+            if let native = controller.codeEditor { try await waitUntil { window.firstResponder === native.controller.textView } }
+            else { try await waitForScript(controller, "document.querySelector('.app-search-match') === null && document.querySelector('.cm-content') === document.activeElement") }
             try require(controller.sidebarVisible == sidebarWasVisible && controller.expandedFolders == expandedFolders,
                         "\(suffix): Escape restores file sidebar state and editor focus")
         }
@@ -176,14 +201,10 @@ extension IntegrationTests {
         controller.nativeSearch.setQuery("needle")
         try await waitUntil { controller.nativeSearch.snapshot?.total == 1200 }
         guard let snapshot = controller.nativeSearch.snapshot else { throw Failure(message: "Missing paged results") }
-        let page = try await controller.call("return window.coflat.searchPage(generation, version, 1000)",
-            arguments: ["generation": snapshot.generation, "version": snapshot.version]) as? [String: Any]
-        let rows = page?["rows"] as? [[String: Any]]
-        try require(rows?.count == 200 && rows?.first?["line"] as? Int == 1001,
-                    "result pages retain all matches and fetch bounded source snippets")
         controller.nativeSearch.activate(1199, snapshot: snapshot)
         try await waitUntil { controller.nativeSearch.snapshot?.activeIndex == 1199 }
-        try await waitForScript(controller, "document.querySelector('.app-search-match-active') !== null")
+        try require(controller.codeEditor?.selection == NSRange(location: 1199 * "needle 中文 😀\n".utf16.count, length: 6),
+                    "native result pages navigate to exact UTF-16 offsets beyond the first page")
         try require(true, "native results navigate beyond the first page")
         let otherFile = folder.appendingPathComponent("search-tab.txt")
         try Data("Different document\n".utf8).write(to: otherFile)
@@ -199,9 +220,9 @@ extension IntegrationTests {
         other.close()
         controller.nativeSearch.clear(focusEditor: false)
         try await waitUntil { controller.nativeSearch.snapshot?.total == 0 && controller.nativeSearch.snapshot?.pending == false }
-        let stalePage = try await controller.call("return window.coflat.searchPage(generation, version, 0)",
-            arguments: ["generation": snapshot.generation, "version": snapshot.version])
-        try require(stalePage == nil || stalePage is NSNull, "clearing search invalidates old page requests")
+        let before = controller.codeEditor?.selection
+        controller.nativeSearch.activate(0, snapshot: snapshot)
+        try require(controller.codeEditor?.selection == before, "clearing native search invalidates old result requests")
     }
 }
 #endif

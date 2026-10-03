@@ -23,4 +23,18 @@ async function visit(path: string): Promise<void> {
 await visit("../coflat");
 // Coflat's parser and math dependencies are bundled in its public distribution.
 for (const name of ["katex", "pandocmd-cst", "@lezer/common", "@codemirror/legacy-modes"]) await visit(join("../coflat/node_modules", name));
+// Record the pinned native packages alongside the bundled JavaScript notices.
+const pins = JSON.parse(await readFile("Package.resolved", "utf8")) as {
+  pins: { identity: string; location: string; state: { revision: string; version?: string } }[];
+};
+const checkouts = await readdir(".build/checkouts");
+for (const pin of pins.pins) {
+  const checkout = checkouts.find((name) => name.toLowerCase() === pin.identity);
+  if (!checkout) continue;
+  const path = join(".build/checkouts", checkout);
+  const files = await readdir(path);
+  const licenseFiles = files.filter((name) => /^(licen[sc]e|copying|notice)(\.|$)/i.test(name));
+  const licenses = await Promise.all(licenseFiles.map((name) => readFile(join(path, name), "utf8")));
+  notices.push(`${checkout} ${pin.state.version ?? pin.state.revision}\n${pin.location}\nRevision: ${pin.state.revision}\n${licenses.join("\n") || "See upstream repository for licensing and bundled parser notices."}`);
+}
 await Bun.write(process.argv[2] ?? "build/Third-Party-Notices.txt", notices.join("\n\n--------------------\n\n"));

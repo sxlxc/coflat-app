@@ -29,10 +29,3 @@ body { background: var(--cf-bg); color: var(--cf-fg); }
 #editor .cm-editor .app-search-match-active { background: light-dark(#ffc243, #a66c00); outline: 1px solid light-dark(#a56a00, #ffd56a); }
 #editor .cm-panels-top { margin-top: var(--toolbar-inset, 0px); }
 button, input { font: inherit; }
-.text-editor { background: var(--cf-bg); color: var(--cf-fg); }
-.text-editor .cm-scroller { font: 13px/1.5 var(--cf-code-font); }
-.text-editor .cm-content { padding: 12px 0; caret-color: var(--cf-fg); }
-.text-editor .cm-line { padding: 0 12px; }
-.text-editor .cm-gutters { background: var(--cf-bg); color: var(--cf-muted); border-right: 1px solid var(--cf-border); }
-.text-editor .cm-cursor { border-left-color: var(--cf-fg); }
-.text-editor.cm-focused .cm-selectionBackground, .text-editor .cm-selectionBackground { background: var(--cf-selection); }

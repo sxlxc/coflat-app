@@ -99,3 +99,49 @@ import Testing
         #expect(try TextBuffer(data: buffer.data()).text == expected)
     }
 }
+
+@Test func nativeSearchUsesUTF16AndLiteralQueries() throws {
+    let search = try SourceSearch(source: "😀 [x]\n中文 [x]", query: "[x]", caseSensitive: true, wholeWord: false)
+    #expect(search.ranges == [NSRange(location: 3, length: 3), NSRange(location: 10, length: 3)])
+    #expect(search.row(at: 1)?.line == 2)
+    #expect(search.row(at: 1)?.highlight == NSRange(location: 3, length: 3))
+    #expect(try SourceSearch(source: "abc", query: "", caseSensitive: false, wholeWord: false).ranges.isEmpty)
+}
+
+@Test func nativeSearchWholeWordsAndCase() throws {
+    let text = "cat Cat catfish cat_1 écat caté cat\u{301} cat"
+    #expect(try SourceSearch(source: text, query: "cat", caseSensitive: false, wholeWord: true).ranges.count == 3)
+    #expect(try SourceSearch(source: text, query: "cat", caseSensitive: true, wholeWord: true).ranges.count == 2)
+}
+
+@Test func nativeSearchBoundsUnicodeSnippets() throws {
+    let search = try SourceSearch(source: String(repeating: "😀", count: 100) + "needle" + String(repeating: "😀", count: 100),
+                              query: "needle", caseSensitive: true, wholeWord: false)
+    let row = try #require(search.row(at: 0))
+    #expect(!row.snippet.contains("�"))
+    #expect((row.snippet as NSString).substring(with: row.highlight) == "needle")
+    #expect(row.snippet.utf16.count <= 242)
+    #expect(search.row(at: 1) == nil)
+}
+
+@Test func nativeSearchLookupAndPaging() throws {
+    let search = try SourceSearch(source: "😀 hit\nhit hit", query: "hit", caseSensitive: true, wholeWord: false)
+    #expect(search.lowerBound(at: 0) == 0)
+    #expect(search.lowerBound(at: 3) == 0)
+    #expect(search.lowerBound(at: 4) == 1)
+    #expect(search.lowerBound(at: 99) == 3)
+    let rows = search.rows(in: 1..<20)
+    #expect(rows.map(\.range) == Array(search.ranges.dropFirst()))
+    #expect(rows.map(\.line) == [2, 2])
+}
+
+@Test func nativeSearchHonorsCancellation() async {
+    let worker = Task {
+        withUnsafeCurrentTask { $0?.cancel() }
+        return try SourceSearch(source: String(repeating: "hit ", count: 100_000), query: "hit", caseSensitive: true, wholeWord: false)
+    }
+    do {
+        _ = try await worker.value
+        Issue.record("Cancelled search completed")
+    } catch { #expect(error is CancellationError) }
+}

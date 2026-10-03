@@ -1,4 +1,5 @@
 import AppKit
+import DocumentCore
 
 struct SearchSnapshot: Decodable {
     let generation: Int
@@ -59,7 +60,7 @@ private final class SearchResultCell: NSTableCellView {
     required init?(coder: NSCoder) { fatalError("Programmatic search cell") }
 }
 
-/// Native chrome owns the query; the web editor owns matches and coordinates.
+/// Native chrome owns the query; matches come from the active editing surface.
 @MainActor
 final class NativeSearch: NSViewController, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
     private weak var owner: EditorWindowController?
@@ -77,6 +78,7 @@ final class NativeSearch: NSViewController, NSSearchFieldDelegate, NSTableViewDa
     private var caseSensitive = false
     private var wholeWord = false
     private var available = true
+    private var sourceSearch: SourceSearch?
     var isSearching: Bool { !query.isEmpty }
     var field: NSSearchField { toolbarItem.searchField }
     var fieldEditor: NSTextView? {
@@ -227,8 +229,22 @@ final class NativeSearch: NSViewController, NSSearchFieldDelegate, NSTableViewDa
     }
 
     func editorReady() { sendQuery() }
+    func sourceChanged() {
+        if isSearching, owner?.isCodeMode == true { sendQuery(selectMatch: false) }
+    }
 
-    private func sendQuery() {
+    func selectionChanged() {
+        guard let owner, owner.isCodeMode, let sourceSearch, let snapshot, !snapshot.pending,
+              let selection = owner.codeEditor?.selection else { return }
+        let index = sourceSearch.lowerBound(at: selection.location)
+        let active = index < sourceSearch.ranges.count && sourceSearch.ranges[index] == selection ? index : -1
+        guard active != snapshot.activeIndex else { return }
+        receive(SearchSnapshot(generation: generation, version: snapshot.version, total: snapshot.total,
+                               activeIndex: active, pending: false))
+        owner.codeEditor?.selectSearchMatch(active >= 0 ? sourceSearch.ranges[active] : nil)
+    }
+
+    private func sendQuery(selectMatch: Bool = true) {
         generation += 1
         queryTask?.cancel()
         resetResults()
@@ -237,6 +253,39 @@ final class NativeSearch: NSViewController, NSSearchFieldDelegate, NSTableViewDa
         guard let owner, owner.isReady else { return }
         let generation = generation
         let session = owner.markdown?.mirror.session
+        if owner.isCodeMode {
+            sourceSearch = nil
+            owner.codeEditor?.setSearchMatches([])
+            let source = owner.markdown?.mirror.buffer.text ?? ""
+            let query = query, caseSensitive = caseSensitive, wholeWord = wholeWord
+            queryTask = Task { @MainActor [weak self, weak owner] in
+                do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
+                let worker = Task.detached(priority: .userInitiated) {
+                    try SourceSearch(source: source, query: query, caseSensitive: caseSensitive, wholeWord: wholeWord)
+                }
+                let result: SourceSearch
+                do {
+                    result = try await withTaskCancellationHandler {
+                        try await worker.value
+                    } onCancel: { worker.cancel() }
+                } catch { return }
+                guard let self, let owner, !Task.isCancelled, self.generation == generation,
+                      owner.isCodeMode, owner.markdown?.mirror.session == session else { return }
+                self.sourceSearch = result
+                let selection = owner.codeEditor?.selection ?? NSRange(location: 0, length: 0)
+                let next = result.lowerBound(at: selection.location)
+                let active: Int
+                if selectMatch { active = result.ranges.isEmpty ? -1 : (next < result.ranges.count ? next : 0) }
+                else { active = next < result.ranges.count && result.ranges[next] == selection ? next : -1 }
+                owner.codeEditor?.setSearchMatches(result.ranges)
+                self.receive(SearchSnapshot(generation: generation, version: generation,
+                                            total: result.ranges.count, activeIndex: active, pending: false))
+                if selectMatch, active >= 0 { owner.codeEditor?.select(result.ranges[active]) }
+                owner.codeEditor?.selectSearchMatch(active >= 0 ? result.ranges[active] : nil)
+            }
+            return
+        }
+        sourceSearch = nil
         let request: [String: Any] = ["generation": generation, "query": query,
                                      "caseSensitive": caseSensitive, "wholeWord": wholeWord]
         queryTask = Task { @MainActor [weak self, weak owner] in
@@ -285,6 +334,22 @@ final class NativeSearch: NSViewController, NSSearchFieldDelegate, NSTableViewDa
     func navigate(_ direction: Int) {
         guard isSearching else { begin(); return }
         guard let owner, owner.isReady, available else { return }
+        if owner.isCodeMode {
+            guard let sourceSearch, let snapshot, !sourceSearch.ranges.isEmpty else { return }
+            let caret = owner.codeEditor?.selection.location ?? 0
+            let index: Int
+            if snapshot.activeIndex >= 0 {
+                index = (snapshot.activeIndex + direction + sourceSearch.ranges.count) % sourceSearch.ranges.count
+            } else if direction > 0 {
+                let next = sourceSearch.lowerBound(at: caret)
+                index = next < sourceSearch.ranges.count ? next : 0
+            } else {
+                let next = sourceSearch.lowerBound(at: caret)
+                index = next > 0 ? next - 1 : sourceSearch.ranges.count - 1
+            }
+            activate(index, snapshot: snapshot)
+            return
+        }
         let generation = generation
         let session = owner.markdown?.mirror.session
         Task { @MainActor [weak self, weak owner] in
@@ -329,6 +394,19 @@ final class NativeSearch: NSViewController, NSSearchFieldDelegate, NSTableViewDa
 
     private func requestPage(_ offset: Int) {
         guard pages[offset] == nil, let snapshot, !snapshot.pending, let owner, owner.isReady, available else { return }
+        if owner.isCodeMode, let sourceSearch {
+            let indexes = offset..<min(offset + 200, sourceSearch.ranges.count)
+            for (index, row) in zip(indexes, sourceSearch.rows(in: indexes)) {
+                rows[index] = SearchResult(index: index, from: row.range.location, to: NSMaxRange(row.range), line: row.line,
+                                           snippet: row.snippet, highlightFrom: row.highlight.location, highlightTo: NSMaxRange(row.highlight))
+            }
+            // Avoid recursively asking the table for views while it is laying out a row.
+            Task { @MainActor [weak self] in
+                guard self?.snapshot?.version == snapshot.version, self?.generation == snapshot.generation else { return }
+                self?.table.reloadData(forRowIndexes: IndexSet(integersIn: indexes), columnIndexes: IndexSet(integer: 0))
+            }
+            return
+        }
         let session = owner.markdown?.mirror.session
         pages[offset] = Task { @MainActor [weak self, weak owner] in
             guard let owner else { return }
@@ -359,6 +437,11 @@ final class NativeSearch: NSViewController, NSSearchFieldDelegate, NSTableViewDa
     func activate(_ index: Int, snapshot: SearchSnapshot) {
         guard let owner, owner.isReady, available, snapshot.generation == generation,
               snapshot.version == self.snapshot?.version else { return }
+        if owner.isCodeMode, let sourceSearch, sourceSearch.ranges.indices.contains(index) {
+            owner.codeEditor?.select(sourceSearch.ranges[index])
+            selectionChanged()
+            return
+        }
         Task { @MainActor [weak self, weak owner] in
             guard let owner else { return }
             do {

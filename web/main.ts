@@ -1,19 +1,18 @@
-import { mountEditor } from "@chaoxu/coflat";
+import { mountEditor, type MountedEditor } from "@chaoxu/coflat";
 import { redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { EditorView, ViewPlugin } from "@codemirror/view";
 import type { ChangeSet } from "@codemirror/state";
 import "@chaoxu/coflat/style.css";
 import "./style.css";
 import { Bridge, type NativeMessage, type TextEdit } from "./bridge";
-import { mountTextEditor, type EditorSurface } from "./text-editor";
 import { DocumentSearch, type SearchRequest } from "./search";
 
 interface InitialDocument {
   readonly source: string;
   readonly session: string;
   readonly position: number;
+  readonly selection?: { from: number; to: number };
   readonly dark: boolean;
-  readonly plainText: boolean;
   readonly topInset: number;
   readonly diagnostics?: boolean;
 }
@@ -24,7 +23,7 @@ declare global {
     coflat: {
       initialize(document: InitialDocument): void;
       snapshot(hold?: boolean): Promise<{ session: string; revision: number; source: string; position: number }>;
-      barrier(hold?: boolean): Promise<{ session: string; revision: number; position: number }>;
+      barrier(hold?: boolean): Promise<{ session: string; revision: number; position: number; selection: { from: number; to: number } }>;
       release(): void;
       command(command: string): boolean;
       setSearch(request: SearchRequest): void;
@@ -46,7 +45,7 @@ const notice = document.querySelector<HTMLElement>("#notice");
 if (!parent || !notice) throw new Error("Missing editor shell");
 const root = parent;
 const notification = notice;
-let editor: EditorSurface | null = null;
+let editor: MountedEditor | null = null;
 let view: EditorView | null = null;
 let search: DocumentSearch | null = null;
 let bridge: Bridge | null = null;
@@ -152,10 +151,8 @@ function initialize(initial: InitialDocument): void {
     view = mounted;
     return { destroy() { if (view === mounted) view = null; } };
   })];
-  root.setAttribute("aria-label", initial.plainText ? "Text document" : "Markdown document");
-  editor = initial.plainText ? mountTextEditor({
-    parent: root, doc: initial.source, onChange, onSelectionChange: status, extensions,
-  }) : mountEditor({
+  root.setAttribute("aria-label", "Markdown document");
+  editor = mountEditor({
     parent: root,
     doc: initial.source,
     onDocumentChange: ({ changes }) => onChange(changes),
@@ -183,12 +180,18 @@ function initialize(initial: InitialDocument): void {
   contentTopPadding = view ? parseFloat(getComputedStyle((view as EditorView).contentDOM).paddingTop) || 0 : 0;
   setTopInset(initial.topInset);
   if (initial.position > 0) editor.scrollToPosition(initial.position, { select: true, center: true });
+  if (initial.selection && view) {
+    const mounted = view as EditorView;
+    const from = Math.min(initial.selection.from, mounted.state.doc.length);
+    const to = Math.min(initial.selection.to, mounted.state.doc.length);
+    mounted.dispatch({ selection: { anchor: from, head: to }, scrollIntoView: true });
+  }
   editor.focus();
   void post({ type: "initialized", session: initial.session }).catch((error: unknown) => showNotice(String(error)));
   status();
 }
 
-async function barrier(hold = false): Promise<{ session: string; revision: number; position: number }> {
+async function barrier(hold = false): Promise<{ session: string; revision: number; position: number; selection: { from: number; to: number } }> {
   if (!bridge || !editor || !view) throw new Error("Editor is still loading");
   const current = bridge;
   if (view.composing) {
@@ -211,7 +214,9 @@ async function barrier(hold = false): Promise<{ session: string; revision: numbe
     if (bridge !== current) throw new Error("Document was reloaded during save");
     if (revision === current.revision) break;
   }
-  return { session: current.session, revision: current.revision, position: view.state.selection.main.head };
+  const selection = view.state.selection.main;
+  return { session: current.session, revision: current.revision, position: selection.head,
+    selection: { from: selection.from, to: selection.to } };
 }
 
 async function snapshot(hold = false): Promise<{ session: string; revision: number; source: string; position: number }> {

@@ -22,6 +22,18 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     weak var markdown: MarkdownDocument?
     private(set) var workspace: URL?
     let webView: WKWebView
+    private(set) var isCodeMode = false
+    private(set) var codeEditor: NativeCodeEditor?
+    private var editorHost: NSView?
+    private var editorContainerController: NSViewController?
+    private var webLoaded = false
+    private var switchingMode = false
+    private var pendingSelection: NSRange?
+    private var modePreferenceURL: URL?
+    private var modeControl: NSSegmentedControl?
+    private let codeNotice = NSTextField(wrappingLabelWithString: "")
+    private var codeNotices: [String: String] = [:]
+    var supportsCoflat: Bool { markdown?.fileType != "public.plain-text" && markdown != nil }
     private let resources: ResourceHandler
     private let sidebar = FolderSidebar()
     private let sidebarContainer = NSViewController()
@@ -40,7 +52,10 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     #endif
     enum EditorState { case loading, ready, unresponsive, recovering, disposed }
     private(set) var editorState: EditorState = .loading {
-        didSet { if editorState != .ready { nativeSearch.editorUnavailable() } }
+        didSet {
+            if editorState != .ready { nativeSearch.editorUnavailable() }
+            modeControl?.isEnabled = editorState == .ready && !switchingMode
+        }
     }
     var isReady: Bool { editorState == .ready }
     private lazy var rpc: EditorRPC = {
@@ -55,6 +70,10 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
 
     init(document: MarkdownDocument? = nil, workspace: URL? = nil) {
         markdown = document
+        modePreferenceURL = document?.fileURL
+        isCodeMode = document?.fileType == "public.plain-text" || document?.fileURL.map {
+            UserDefaults.standard.dictionary(forKey: "nativeCodeModes.v1")?[$0.path] as? Bool == true
+        } == true
         self.workspace = document?.workspace ?? workspace
         let root = Bundle.main.resourceURL!.appendingPathComponent("Web", isDirectory: true)
         resources = ResourceHandler(root: root)
@@ -100,7 +119,8 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         appearanceObservation = window.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in self?.updateAppearance() }
         }
-        webView.load(URLRequest(url: URL(string: "coflat://app/index.html")!))
+        if isCodeMode { activateCodeEditor() }
+        else { webView.load(URLRequest(url: URL(string: "coflat://app/index.html")!)) }
     }
 
     required init?(coder: NSCoder) { fatalError("Programmatic window") }
@@ -140,6 +160,8 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         split.addSplitViewItem(sidebarItem)
         let editorContainer = NSViewController()
         let container = EditorContentView()
+        editorHost = container
+        editorContainerController = editorContainer
         container.topInsetChanged = { [weak self] inset in
             guard let self else { return }
             self.topInset = inset
@@ -200,6 +222,18 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         split.addSplitViewItem(editorItem)
         window?.contentViewController = split
         setupRecoveryBar(in: container)
+        codeNotice.font = .systemFont(ofSize: 12)
+        codeNotice.textColor = .secondaryLabelColor
+        codeNotice.drawsBackground = true
+        codeNotice.backgroundColor = .windowBackgroundColor
+        codeNotice.isHidden = true
+        codeNotice.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(codeNotice)
+        NSLayoutConstraint.activate([
+            codeNotice.topAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor, constant: 8),
+            codeNotice.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
+            codeNotice.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12)
+        ])
         if markdown == nil {
             let hint = NSTextField(labelWithString: "Choose a file in the sidebar, or create a document.")
             hint.textColor = .secondaryLabelColor
@@ -238,6 +272,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
 
     func focusEditor() {
         guard isReady else { return }
+        if isCodeMode { codeEditor?.focus(); return }
         window?.makeFirstResponder(webView)
         command("focus")
     }
@@ -272,13 +307,15 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     func initialDocument() -> [String: Any] {
         guard let markdown else { return [:] }
         window?.contentView?.layoutSubtreeIfNeeded()
+        let selection = pendingSelection ?? NSRange(location: markdown.position, length: 0)
         return ["source": markdown.mirror.buffer.text, "session": markdown.mirror.session,
-                "position": markdown.position, "dark": isDark, "plainText": markdown.fileType == "public.plain-text", "topInset": topInset,
+                "position": markdown.position, "selection": ["from": selection.location, "to": NSMaxRange(selection)],
+                "dark": isDark, "topInset": topInset,
                 "diagnostics": (NSApp.delegate as? AppDelegate)?.testing == true]
     }
 
     private func updateTopInset() {
-        guard isReady else { return }
+        guard isReady, !isCodeMode else { return }
         Task { @MainActor in
             try? await call("window.coflat.setTopInset(inset)", arguments: ["inset": topInset])
         }
@@ -292,6 +329,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
               let body = message.body as? [String: Any], let type = body["type"] as? String, let markdown else {
             replyHandler(nil, "Invalid editor message"); return
         }
+        guard !isCodeMode else { replyHandler(nil, "Coflat mode is inactive"); return }
         if type == "ready" {
             rpc.invalidate()
             markdown.restartSession()
@@ -306,6 +344,8 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         do {
             switch type {
             case "initialized":
+                webLoaded = true
+                pendingSelection = nil
                 editorState = .ready
                 nativeSearch.editorReady()
                 recoveryBar.isHidden = true
@@ -375,8 +415,18 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         try await rpc.call(body, arguments: arguments, timeout: timeout, requiresResponsiveEditor: requiresResponsiveEditor)
     }
 
-    func flush(hold: Bool = false) async throws {
+    @discardableResult
+    func flush(hold: Bool = false) async throws -> NSRange {
         guard isReady, let markdown else { throw DocumentError.notReady }
+        if isCodeMode, let codeEditor {
+            guard !codeEditor.isComposing else {
+                throw NSError(domain: "Coflat.Editor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Finish text composition before saving or switching modes."])
+            }
+            guard sameSource(codeEditor.text, markdown.mirror.buffer.text) else { throw DocumentError.staleRevision }
+            markdown.position = codeEditor.selection.location
+            if hold { codeEditor.setEditable(false) }
+            return codeEditor.selection
+        }
         guard let result = try await call("return await window.coflat.barrier(hold)", arguments: ["hold": hold],
                                          requiresResponsiveEditor: true) as? [String: Any],
               let session = result["session"] as? String,
@@ -384,9 +434,15 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
               revision <= markdown.mirror.revision else { throw DocumentError.staleRevision }
         // A newer native revision can already have arrived while the JS reply was in flight.
         markdown.position = result["position"] as? Int ?? markdown.position
+        guard let selection = result["selection"] as? [String: Int],
+              let from = selection["from"], let to = selection["to"], from >= 0, to >= from else {
+            throw DocumentError.invalidChange
+        }
+        return NSRange(location: from, length: to - from)
     }
 
     func releaseInput() {
+        if isCodeMode { codeEditor?.setEditable(true); return }
         Task { @MainActor in try? await call("window.coflat.release()") }
     }
 
@@ -394,8 +450,8 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         if let field = nativeSearch.fieldEditor {
             switch name {
             case "selectAll": field.selectAll(nil); return
-            case "undo": field.undoManager?.undo(); return
-            case "redo": field.undoManager?.redo(); return
+            case "undo": field.undoManager?.undo(); nativeSearch.setQuery(nativeSearch.field.stringValue); return
+            case "redo": field.undoManager?.redo(); nativeSearch.setQuery(nativeSearch.field.stringValue); return
             default: break
             }
         }
@@ -406,6 +462,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         default: break
         }
         guard isReady else { return }
+        if isCodeMode { codeEditor?.command(name); return }
         Task { @MainActor in
             do { try await call("return window.coflat.command(name)", arguments: ["name": name]) }
             catch { markdown?.presentError(error) }
@@ -413,7 +470,11 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     }
 
     func notice(_ message: String, category: String = "general") {
-        guard isReady else { return }
+        if message.isEmpty { codeNotices.removeValue(forKey: category) }
+        else { codeNotices[category] = message }
+        codeNotice.stringValue = codeNotices.sorted { $0.key < $1.key }.map(\.value).joined(separator: "\n")
+        codeNotice.isHidden = !isCodeMode || codeNotices.isEmpty
+        guard isReady, !isCodeMode else { return }
         Task { @MainActor in
             try? await call("window.coflat.notice(message, category)", arguments: ["message": message, "category": category])
         }
@@ -421,6 +482,17 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
 
     func reloadSource() {
         guard let markdown else { return }
+        if isCodeMode {
+            markdown.restartSession()
+            codeEditor?.load(markdown.mirror.buffer.text, selection: NSRange(location: markdown.position, length: 0))
+            codeEditor?.updateLanguage(url: markdown.fileURL, markdown: supportsCoflat)
+            codeEditor?.setEditable(true)
+            editorState = .ready
+            recoveryBar.isHidden = true
+            updateCodeStatus()
+            nativeSearch.editorReady()
+            return
+        }
         rpc.invalidate()
         markdown.restartSession()
         resources.reset()
@@ -439,10 +511,17 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         // A custom "Edited" subtitle would duplicate that system indicator.
         window?.subtitle = ""
         window?.representedURL = markdown.fileURL
+        if markdown.fileURL != modePreferenceURL {
+            rememberEditorMode()
+            modePreferenceURL = markdown.fileURL
+            codeEditor?.updateLanguage(url: markdown.fileURL, markdown: supportsCoflat)
+        }
         if let url = markdown.fileURL { sidebar.select(url) }
     }
 
     private func updateAppearance() {
+        codeEditor?.updateAppearance()
+        if isCodeMode { return }
         webView.underPageBackgroundColor = .textBackgroundColor
         guard isReady else { return }
         Task { @MainActor in try? await call("window.coflat.appearance(dark)", arguments: ["dark": isDark]) }
@@ -469,6 +548,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     }
 
     private func editorDidStall() {
+        codeEditor?.setEditable(false)
         editorState = .unresponsive
         recoveryBar.isHidden = false
         window?.subtitle = "Saving paused — editor not responding"
@@ -485,6 +565,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         alert.addButton(withTitle: "Reload")
         alert.beginSheetModal(for: window) { [weak self] response in
             guard response == .alertSecondButtonReturn, let self else { return }
+            if self.isCodeMode { self.reloadSource(); return }
             self.rpc.invalidate()
             self.editorState = .recovering
             self.webView.reload()
@@ -492,6 +573,8 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        webLoaded = false
+        guard !isCodeMode else { return }
         rpc.invalidate()
         editorState = .recovering
         recoveryBar.isHidden = false
@@ -537,10 +620,25 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         (NSApp.delegate as? AppDelegate)?.rememberSession()
     }
     @objc func openFolder(_ sender: Any?) { (NSApp.delegate as? AppDelegate)?.openFolder(sender) }
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.init("sidebarMenu"), .sidebarTrackingSeparator, .flexibleSpace, .init("search")] }
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.init("sidebarMenu"), .sidebarTrackingSeparator, .flexibleSpace] + (supportsCoflat ? [.init("editorMode")] : []) + [.init("search")]
+    }
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.flexibleSpace] + toolbarAllowedItemIdentifiers(toolbar) }
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         if identifier.rawValue == "search" { return nativeSearch.toolbarItem }
+        if identifier.rawValue == "editorMode" {
+            let item = NSToolbarItem(itemIdentifier: identifier)
+            let control = NSSegmentedControl(labels: ["Coflat", "Code"], trackingMode: .selectOne,
+                                             target: self, action: #selector(changeEditorMode))
+            control.selectedSegment = isCodeMode ? 1 : 0
+            control.setAccessibilityLabel("Editing mode")
+            control.isEnabled = isReady
+            modeControl = control
+            item.view = control
+            item.label = "Editing Mode"
+            item.visibilityPriority = .high
+            return item
+        }
         guard identifier.rawValue == "sidebarMenu" else { return nil }
         let item = NSMenuToolbarItem(itemIdentifier: identifier)
         item.label = "Sidebar"
@@ -571,10 +669,111 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         menu.items.first?.isEnabled = canToggleSidebar
     }
 
+    private func activateCodeEditor(selection: NSRange? = nil) {
+        guard let markdown, let editorHost else { return }
+        let editor = NativeCodeEditor(source: markdown.mirror.buffer.text, url: markdown.fileURL, markdown: supportsCoflat)
+        codeEditor = editor
+        editorContainerController?.addChild(editor.controller)
+        editor.view.translatesAutoresizingMaskIntoConstraints = false
+        editorHost.addSubview(editor.view, positioned: .below, relativeTo: webView)
+        NSLayoutConstraint.activate([
+            editor.view.topAnchor.constraint(equalTo: editorHost.safeAreaLayoutGuide.topAnchor),
+            editor.view.bottomAnchor.constraint(equalTo: editorHost.bottomAnchor),
+            editor.view.leadingAnchor.constraint(equalTo: editorHost.leadingAnchor),
+            editor.view.trailingAnchor.constraint(equalTo: editorHost.trailingAnchor)
+        ])
+        editor.changed = { [weak self] range, text in
+            guard let self, self.isCodeMode, let markdown = self.markdown else { return }
+            do {
+                let mirror = markdown.mirror
+                try markdown.acceptChanges(session: mirror.session, base: mirror.revision, revision: mirror.revision + 1,
+                                           changes: [TextEdit(from: range.location, to: NSMaxRange(range), insert: text)])
+                self.nativeSearch.sourceChanged()
+                self.updateCodeStatus()
+            } catch {
+                // Never silently allow a divergent native view to be saved.
+                self.editorDidStall()
+                markdown.presentError(error)
+            }
+        }
+        editor.selectionChanged = { [weak self] in self?.updateCodeStatus() }
+        editor.select(selection ?? NSRange(location: markdown.position, length: 0))
+        webView.isHidden = true
+        recoveryBar.isHidden = true
+        codeNotice.isHidden = codeNotices.isEmpty
+        editor.updateAppearance()
+        editorState = .ready
+        nativeSearch.editorReady()
+        updateCodeStatus()
+        updateStatus()
+    }
+
+    private func updateCodeStatus() {
+        guard isCodeMode, let codeEditor else { return }
+        markdown?.position = codeEditor.selection.location
+        canUndo = codeEditor.canUndo
+        canRedo = codeEditor.canRedo
+        nativeSearch.selectionChanged()
+    }
+
+    @objc private func changeEditorMode(_ sender: NSSegmentedControl) {
+        let code = sender.selectedSegment == 1
+        Task { @MainActor in
+            do { try await setCodeMode(code) }
+            catch { self.markdown?.presentError(error) }
+            sender.selectedSegment = self.isCodeMode ? 1 : 0
+        }
+    }
+
+    func setCodeMode(_ code: Bool) async throws {
+        guard code != isCodeMode else { return }
+        guard supportsCoflat, isReady, !switchingMode, let markdown else { throw DocumentError.notReady }
+        switchingMode = true
+        modeControl?.isEnabled = false
+        defer { switchingMode = false; modeControl?.isEnabled = isReady }
+        let selection: NSRange
+        do { selection = try await flush(hold: true) }
+        catch { releaseInput(); throw error }
+        guard !disposed, isReady else { releaseInput(); throw DocumentError.notReady }
+        editorState = .loading
+        rpc.invalidate()
+        markdown.restartSession()
+        isCodeMode = code
+        modeControl?.selectedSegment = code ? 1 : 0
+        canUndo = false; canRedo = false
+        if code {
+            activateCodeEditor(selection: selection)
+            focusEditor()
+        } else {
+            codeEditor?.dispose()
+            codeEditor = nil
+            codeNotice.isHidden = true
+            webView.isHidden = false
+            markdown.position = selection.location
+            pendingSelection = selection
+            if webLoaded {
+                do { try await call("window.coflat.initialize(initial)", arguments: ["initial": initialDocument()]) }
+                catch { editorDidStall(); throw error }
+            } else { webView.load(URLRequest(url: URL(string: "coflat://app/index.html")!)) }
+        }
+        rememberEditorMode()
+        markdown.checkpoint()
+    }
+
+    private func rememberEditorMode() {
+        guard supportsCoflat, let url = markdown?.fileURL else { return }
+        var preferences = UserDefaults.standard.dictionary(forKey: "nativeCodeModes.v1") ?? [:]
+        if isCodeMode { preferences[url.path] = true }
+        else { preferences.removeValue(forKey: url.path) }
+        UserDefaults.standard.set(preferences, forKey: "nativeCodeModes.v1")
+    }
+
     func dispose() {
         guard !disposed else { return }; disposed = true
         editorState = .disposed
         nativeSearch.dispose()
+        codeEditor?.dispose()
+        codeEditor = nil
         rpc.dispose()
         appearanceObservation?.invalidate(); appearanceObservation = nil
         sidebar.dispose(); resources.dispose()

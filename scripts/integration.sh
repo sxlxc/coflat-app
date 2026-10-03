@@ -7,6 +7,13 @@ APP="$PWD/build/CoflatTests.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 BIN_DIR="$(swift build --show-bin-path)"
 cp "$BIN_DIR/Coflat" "$APP/Contents/MacOS/Coflat"
+# Swift package resources (Tree-sitter highlight queries) travel with the app.
+for bundle in "$BIN_DIR"/*.bundle; do
+    [[ -d "$bundle" ]] || continue
+    destination="$APP/Contents/Resources/$(basename "$bundle")"
+    rm -rf "$destination"
+    cp -R "$bundle" "$destination"
+done
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier prof.chaoxu.coflat.tests' "$APP/Contents/Info.plist"
 rm -rf "$APP/Contents/Resources/Web"

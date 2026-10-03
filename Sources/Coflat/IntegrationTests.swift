@@ -37,6 +37,12 @@ enum IntegrationTests {
     static func checkLayout(_ controller: EditorWindowController) async throws {
         guard let window = controller.window else { throw Failure(message: "Missing window") }
         window.contentView?.layoutSubtreeIfNeeded()
+        if let native = controller.codeEditor {
+            let frame = native.view.convert(native.view.bounds, to: nil)
+            try require(frame.width >= 400 && frame.maxY <= window.contentLayoutRect.maxY + 1,
+                        "native code editor has usable width and clears the toolbar")
+            return
+        }
         let editorFrame = controller.webView.convert(controller.webView.bounds, to: nil)
         try require(editorFrame.width >= 400, "editor retains usable width beside the sidebar")
         if let container = controller.webView.superview {
@@ -393,8 +399,7 @@ enum IntegrationTests {
         let index = String.Index(utf16Offset: position, in: original)
         let expected = String(original[..<index]) + "abc" + String(original[index...])
         window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(controller.webView)
-        try await controller.call("window.coflat.command('focus')")
+        controller.focusEditor()
         var autosaved = document.fileURL == nil
         var autosaveError: Error?
         for (keyCode, text) in [(UInt16(0), "a"), (UInt16(11), "b"), (UInt16(8), "c")] {
@@ -426,7 +431,8 @@ enum IntegrationTests {
             try await waitUntil { !document.hasUnautosavedChanges }
             try require(true, "native Save action completes after keyboard input")
         }
-        try await controller.call("window.coflat.command('undo')")
+        controller.command("undo")
+        if !controller.isCodeMode { try await Task.sleep(for: .milliseconds(150)) }
         try await controller.flush()
         try require(document.mirror.buffer.text == original, "native typing remains undoable")
         if document.fileURL != nil {
@@ -478,6 +484,16 @@ enum IntegrationTests {
                 let search = controller.nativeSearch.field
                 if search.convert(search.bounds, to: frame).contains(point) {
                     try require(!window.shouldDragToolbar(with: event), "search field receives clicks instead of dragging the window")
+                    continue
+                }
+                var ancestor: NSView? = hit
+                var isModeControl = false
+                while let view = ancestor {
+                    if view is NSSegmentedControl { isModeControl = true; break }
+                    ancestor = view.superview
+                }
+                if isModeControl {
+                    try require(!window.shouldDragToolbar(with: event), "mode switch receives clicks instead of dragging the window")
                     continue
                 }
                 try require(window.shouldDragToolbar(with: event),
@@ -544,55 +560,54 @@ enum IntegrationTests {
         let file = folder.appendingPathComponent("notes.txt")
         try Data(source.utf8).write(to: file)
         guard let document = await app.load(file, workspace: folder, alongside: alongside),
-              let controller = document.editorController else { throw Failure(message: "Could not open text file") }
-        try await waitUntil { controller.isReady }
-        try await checkLayout(controller)
+              let controller = document.editorController, let native = controller.codeEditor else {
+            throw Failure(message: "Could not open native text editor")
+        }
+        try require(controller.isCodeMode && controller.webView.url == nil, "text files open natively without loading WebKit")
+        try require(native.text == document.mirror.buffer.text, "native editor displays exact literal source")
         try await checkNativeTyping(controller)
-        try require(document.fileType == "public.plain-text", "text files retain their native document type")
-        try await waitForScript(controller, "document.querySelector('.text-editor') !== null && window.coflat.inspect().math === 0 && window.coflat.inspect().cstText == null")
-        try require(true, "text editor shows Markdown and math as literal text")
-        try await waitForScript(controller, "getComputedStyle(document.querySelector('.cm-scroller')).fontFamily.includes('monospace')")
-        try require(true, "basic text editor uses a monospace font")
         try await save(document, to: file)
-        try require(try Data(contentsOf: file) == Data(source.utf8), "text save preserves UTF-8 BOM and CRLF")
-        try await controller.call("window.coflat.insert('Edited 😀\\n', 0)")
+        try require(try Data(contentsOf: file) == Data(source.utf8), "native save preserves UTF-8 BOM and CRLF")
+        native.insert("Edited 😀\n", range: NSRange(location: 0, length: 0))
         try await controller.flush()
-        try require(document.mirror.buffer.text.hasPrefix("Edited 😀\n"), "plain-text edits cross the save bridge")
-        try await controller.call("window.coflat.command('undo')")
+        try require(document.mirror.buffer.text.hasPrefix("Edited 😀\n"), "native edits synchronously update persistence")
+        controller.command("undo")
         try await controller.flush()
-        try require(document.mirror.buffer.data() == Data(source.utf8), "plain-text undo restores original bytes")
-        try await controller.call("window.coflat.command('redo')")
+        try require(document.mirror.buffer.data() == Data(source.utf8), "native undo restores original bytes")
+        controller.command("redo")
         try await controller.flush()
+        let edited = document.mirror.buffer.text
+        native.insert("pasted\r\ntext\r", range: NSRange(location: 0, length: 0))
+        try await controller.flush()
+        try require(native.text.hasPrefix("pasted\ntext\n") && !native.text.contains("\r"), "native paste normalizes CRLF before recording edit coordinates")
+        controller.command("undo")
+        try require(native.text == edited, "normalized paste remains undoable")
         let copy = folder.appendingPathComponent("notes-copy.txt")
         try await save(document, to: copy, operation: .saveAsOperation)
-        try require(try Data(contentsOf: copy) == document.mirror.buffer.data(), "text Save As writes current edits")
-        try require(document.recoveryRecord().fileType == "public.plain-text", "text recovery records preserve the editor type")
-        try await controller.call("window.coflat.command('find')")
+        try require(try Data(contentsOf: copy) == document.mirror.buffer.data(), "native Save As writes current edits")
+        try require(document.recoveryRecord().fileType == "public.plain-text", "native recovery retains the document type")
+        controller.command("find")
         try await waitUntil { controller.nativeSearch.fieldEditor != nil }
         controller.nativeSearch.setQuery("Edited")
         try await waitUntil { controller.nativeSearch.snapshot?.total == 1 }
+        controller.nativeSearch.navigate(1)
+        try require(native.selection == NSRange(location: 0, length: 6), "native search selects matching source")
         controller.webViewWebContentProcessDidTerminate(controller.webView)
-        try await waitUntil { controller.isReady }
-        try await waitForScript(controller, "document.querySelector('.text-editor') !== null && window.coflat.inspect().source.startsWith('Edited')")
-        try await waitUntil { controller.nativeSearch.snapshot?.total == 1 }
-        try require(true, "renderer recovery restores the plain-text editor and edits")
+        try require(controller.isReady && native.text == edited, "inactive WebKit termination cannot interrupt native editing")
+        try await captureWindow(controller, name: "native-text-editor")
         document.close()
         guard let reopened = await app.load(copy, workspace: folder, alongside: alongside),
               let reopenedEditor = reopened.editorController else { throw Failure(message: "Could not reopen saved text") }
-        try await waitUntil { reopenedEditor.isReady }
-        try await waitForScript(reopenedEditor, "document.querySelector('.text-editor') !== null && window.coflat.inspect().source.startsWith('Edited')")
-        try require(true, "saved text reopens in the basic editor with edits intact")
+        try require(reopenedEditor.codeEditor?.text == edited, "saved text reopens in the native editor with edits intact")
         reopened.close()
-        for name in ["refs.bib", "config.yaml", "settings.json", ".gitignore", "Makefile"] {
+        for name in ["refs.bib", "config.yaml", "settings.json", ".gitignore", "Makefile", "example.swift"] {
             let other = folder.appendingPathComponent(name)
             try Data("# Raw text\n\t$x$\n".utf8).write(to: other)
             guard let opened = await app.load(other, workspace: folder, alongside: alongside),
                   let editor = opened.editorController else { throw Failure(message: "Could not open \(name)") }
-            try await waitUntil { editor.isReady }
-            try await waitForScript(editor, "document.querySelector('.text-editor') !== null && window.coflat.inspect().math === 0")
+            try require(editor.isCodeMode && editor.codeEditor != nil && editor.webView.url == nil, "\(name) uses native editing")
             opened.close()
         }
-        try require(true, "source, configuration, hidden, and extensionless text files use the basic editor")
         let binary = folder.appendingPathComponent("binary.dat")
         try Data([65, 0, 66]).write(to: binary)
         do {
@@ -612,6 +627,12 @@ enum IntegrationTests {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent("coflat-integration-" + UUID().uuidString)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: folder) }
+            if ProcessInfo.processInfo.environment["COFLAT_CODE_ONLY"] == "1" {
+                try await checkTextEditor(app: app, folder: folder, alongside: nil)
+                try await checkCodeModes(app: app, folder: folder, alongside: nil)
+                print("NATIVE CODE TESTS PASSED")
+                exit(0)
+            }
             let file = folder.appendingPathComponent("paper.md")
             let launchOnly = ProcessInfo.processInfo.environment["COFLAT_LAUNCH_ONLY"] == "1"
             let source = launchOnly
@@ -795,6 +816,7 @@ enum IntegrationTests {
             }
             resourceDocument.close()
             try await checkTextEditor(app: app, folder: folder, alongside: controller.window)
+            try await checkCodeModes(app: app, folder: folder, alongside: controller.window)
             second.close()
             document.close()
 
@@ -853,7 +875,7 @@ enum IntegrationTests {
             try require(restored.contains { $0.fileURL == nil && $0.mirror.buffer.text == "Recovered local version\n" }, "conflicting recovery opens an untitled copy")
             guard let recoveredText = restored.first(where: { $0.mirror.buffer.text == "# Recovered plain text\n" }),
                   let recoveredTextEditor = recoveredText.editorController else { throw Failure(message: "Missing recovered text draft") }
-            try await waitForScript(recoveredTextEditor, "document.querySelector('.text-editor') !== null")
+            try require(recoveredTextEditor.isCodeMode && recoveredTextEditor.codeEditor?.text == recoveredText.mirror.buffer.text, "recovered text opens natively")
             try require(true, "untitled recovery drafts retain plain-text editing")
             try require(try Data(contentsOf: conflictingFile) == Data("External version\n".utf8), "recovery leaves the external version intact")
             restored.forEach { $0.close() }
