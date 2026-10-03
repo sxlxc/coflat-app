@@ -6,7 +6,7 @@ let package = Package(
     platforms: [.macOS(.v13)],
     products: [.library(name: "CodeEditSourceEditor", targets: ["CodeEditSourceEditor"])],
     dependencies: [
-        .package(url: "https://github.com/CodeEditApp/CodeEditTextView.git", from: "0.12.1"),
+        .package(path: "../CodeEditTextView"),
         .package(url: "https://github.com/CodeEditApp/CodeEditLanguages.git", exact: "0.1.20"),
         .package(url: "https://github.com/ChimeHQ/TextFormation", from: "0.8.2")
     ],

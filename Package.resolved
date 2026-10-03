@@ -1,5 +1,5 @@
 {
-  "originHash" : "2215319d7bcf95468609100273b718db5a101b6de6b701279015c78b2eac1577",
+  "originHash" : "9a969ba7cbe793de3d70639354fa140c679cc92b0f11dfe440b21747220b5124",
   "pins" : [
     {
       "identity" : "codeeditlanguages",
@@ -8,15 +8,6 @@
       "state" : {
         "revision" : "331d5dbc5fc8513be5848fce8a2a312908f36a11",
         "version" : "0.1.20"
-      }
-    },
-    {
-      "identity" : "codeedittextview",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/CodeEditApp/CodeEditTextView.git",
-      "state" : {
-        "revision" : "d7ac3f11f22ec2e820187acce8f3a3fb7aa8ddec",
-        "version" : "0.12.1"
       }
     },
     {
@@ -35,15 +26,6 @@
       "state" : {
         "revision" : "98ef3c98609a1e31b7e157b5b619579001a789d6",
         "version" : "1.7.1"
-      }
-    },
-    {
-      "identity" : "swiftlintplugin",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/lukepistrol/SwiftLintPlugin",
-      "state" : {
-        "revision" : "b384a67cf45d9989aed5aab23e226cbc7bc2cd54",
-        "version" : "0.65.0"
       }
     },
     {

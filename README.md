@@ -79,7 +79,7 @@ Build outputs, dependency directories, screenshots, and generated icons are igno
 
 ## Native editor dependency
 
-CodeEditSourceEditor is vendored at the revision recorded in `Packages/CodeEditSourceEditor/UPSTREAM.md`, with transitive revisions in `Package.resolved`. Its upstream project is still in development. No language server is configured, so IDE completion and diagnostics are not provided. IME composition and VoiceOver still need manual validation in Code mode.
+CodeEditSourceEditor and CodeEditTextView are vendored at the revisions recorded in their `Packages/*/UPSTREAM.md` files, with transitive revisions in `Package.resolved`. CodeEditTextView includes a fix for wrapped rows drawing beyond their assigned text range. The upstream projects are still in development. No language server is configured, so IDE completion and diagnostics are not provided. IME composition and VoiceOver still need manual validation in Code mode.
 
 `Packages/CodeEditSourceEditor` vendors the editor sources with the unused symbol dependency removed and Pandoc highlighting integrated. See its `UPSTREAM.md` for source revisions and local patches. Release builds omit debug information because the precompiled language grammars do not distribute the original debug object files; debug builds retain symbols.
 

@@ -9,5 +9,6 @@ Local editor changes:
 - PandocLanguage resolves Markdown block/inline parsers and bundled queries.
 - TreeSitterState resolves the Pandoc inline injection name.
 - CaptureName and EditorTheme style markup captures; block heading styles remain beneath inline styles in TreeSitterClient+Highlight. TreeSitterClient orders outer captures before delimiters at the same offset so overlapping delimiter captures cannot discard emphasis.
+- MinimapView hit testing respects hidden views so a disabled minimap cannot intercept clicks on the editor's right side; fallback hit testing retains superview coordinates. CodeEditorLayoutTests covers clicks near wrapped line ends.
 
 Keep these patches when updating upstream. IntegrationCodeTests exercises markup colors/fonts, injected code, edits, and cursor visibility after switching modes.

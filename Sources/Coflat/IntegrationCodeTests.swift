@@ -129,6 +129,28 @@ extension IntegrationTests {
         try await captureWindow(longEditor, name: "pandoc-source-cursor")
         longDocument.close()
 
+        let wrappingFile = folder.appendingPathComponent("wrapped-source.md")
+        let wrappingSource = "# Wrapped source\n\n" +
+            "This paragraph should wrap naturally and leave a small blank gap at the right edge. " +
+            #"Inline math such as $\frac{a_i+b_i}{c_i} = \sum_{j=1}^{n} x_j$ stays in the source. "# +
+            "The next sentence has distinct words so duplicated text is easy to spot. " +
+            "Chinese 中文 and an emoji 😀 should also appear exactly once. " +
+            "The final sentence ends here, without extra text drawn into the margin.\n"
+        try Data(wrappingSource.utf8).write(to: wrappingFile)
+        guard let wrappingDocument = await app.load(wrappingFile, workspace: folder, alongside: alongside),
+              let wrappingEditor = wrappingDocument.editorController else { throw Failure(message: "Missing wrapping fixture") }
+        try await waitUntil { wrappingEditor.isReady }
+        try await wrappingEditor.setCodeMode(true)
+        guard let wrappingNative = wrappingEditor.codeEditor else { throw Failure(message: "Missing wrapping editor") }
+        for width in [CGFloat(650), 1000] {
+            wrappingEditor.window?.setContentSize(NSSize(width: width, height: 500))
+            wrappingEditor.window?.contentView?.layoutSubtreeIfNeeded()
+            wrappingNative.controller.textView.layoutManager.layoutLines()
+            try require(wrappingNative.text == wrappingSource, "resizing wrapped source preserves its exact text")
+            try await captureWindow(wrappingEditor, name: "wrapped-source-\(Int(width))")
+        }
+        wrappingDocument.close()
+
         let searchFile = folder.appendingPathComponent("search-scroll.txt")
         let searchSource = (1...1000).map { "needle row \($0)\n" }.joined()
         try Data(searchSource.utf8).write(to: searchFile)

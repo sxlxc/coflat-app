@@ -267,12 +267,15 @@ public class MinimapView: FlippedNSView {
     }
 
     override public func hitTest(_ point: NSPoint) -> NSView? {
-        guard let point = superview?.convert(point, to: self) else { return nil }
+        // Custom hit testing must honor visibility too: the hidden minimap still
+        // has a frame over the editor and would otherwise consume text clicks.
+        guard !isHiddenOrHasHiddenAncestor,
+              let localPoint = superview?.convert(point, to: self) else { return nil }
         // For performance, don't hitTest the layout fragment views, but make sure the `documentVisibleView` is
         // hittable.
-        if documentVisibleView.frame.contains(point) {
+        if documentVisibleView.frame.contains(localPoint) {
             return documentVisibleView
-        } else if visibleRect.contains(point) {
+        } else if visibleRect.contains(localPoint) {
             return self
         } else {
             return super.hitTest(point)

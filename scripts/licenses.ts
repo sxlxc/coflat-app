@@ -26,6 +26,7 @@ for (const name of ["katex", "pandocmd-cst", "@lezer/common", "@codemirror/legac
 for (const name of ["LICENSE", "Pandoc-LICENSE", "Zed-Pandoc-LICENSE"]) {
   notices.push(`CodeEditSourceEditor / Pandoc Markdown (${name})\n${await readFile(join("Packages/CodeEditSourceEditor", name), "utf8")}`);
 }
+notices.push(`CodeEditTextView 0.12.1 (locally patched)\nhttps://github.com/CodeEditApp/CodeEditTextView\nRevision: d7ac3f11f22ec2e820187acce8f3a3fb7aa8ddec\n${await readFile("Packages/CodeEditTextView/LICENSE", "utf8")}`);
 // Record the pinned native packages alongside the bundled JavaScript notices.
 const pins = JSON.parse(await readFile("Package.resolved", "utf8")) as {
   pins: { identity: string; location: string; state: { revision: string; version?: string } }[];

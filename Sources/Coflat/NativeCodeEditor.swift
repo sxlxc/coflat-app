@@ -31,6 +31,9 @@ final class NativeCodeEditor: NSObject, @preconcurrency TextViewCoordinator, @pr
             cursorPositions: [.init(range: NSRange(location: 0, length: 0))],
             coordinators: [self])
         controller.loadViewIfNeeded()
+        // Keep wrapped text clear of the right edge and overlay scrollbar. The
+        // controller manages textInsets separately for the gutter and minimap.
+        controller.textView.edgeInsets = .init(left: 0, right: 24)
         let input = NormalizedCodeInput(delegate: controller)
         inputDelegate = input
         controller.textView.delegate = input
