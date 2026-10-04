@@ -1,0 +1,23 @@
+/* Optional editor palette inspired by Lean blueprint pages. */
+.cf-theme-blueprint-book {
+  --cf-bg: #e8e8e8;
+  --cf-fg: #0a0a14;
+  --cf-muted: #536878;
+  --cf-border: #c2c2c2;
+  --cf-subtle: #dbdbdb;
+  --cf-accent: #396282;
+  --cf-selection: rgba(73, 125, 165, 0.25);
+  --cf-content-font: KaTeX_Main, ui-serif, serif;
+  --cf-code-font: Monaco, "DejaVu Sans Mono", Consolas, monospace;
+  --cf-base-font-size: 18px;
+  --cf-line-height: 1.4;
+  --cf-content-max-width: 800px;
+  --cf-doc-content-padding-block-start: 16px;
+  --cf-doc-content-padding-block-end: 40px;
+  --cf-doc-content-padding-inline: 24px;
+}
+
+.cf-theme-blueprint-book .cf-heading-line-1,
+.cf-theme-blueprint-book .cf-heading-line-2 {
+  color: #0f2f48;
+}

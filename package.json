@@ -6,8 +6,9 @@
   "packageManager": "bun@1.4.2",
   "scripts": {
     "build": "bash scripts/build.sh",
-    "build:web": "vite build",
-    "typecheck": "tsc --noEmit",
+    "build:editor": "bash scripts/build-editor.sh",
+    "build:web": "bun run build:editor && tsc --noEmit && vite build",
+    "typecheck": "bun run build:editor && tsc --noEmit",
     "test": "bun test web/*.test.ts",
     "test:native": "bash scripts/test-native.sh",
     "test:integration": "bash scripts/integration.sh",

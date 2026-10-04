@@ -20,9 +20,9 @@ async function visit(path: string): Promise<void> {
     await visit(dependency.slice(0, -"/package.json".length));
   }
 }
-await visit("../coflat");
+await visit("vendor/coflat");
 // Coflat's parser and math dependencies are bundled in its public distribution.
-for (const name of ["katex", "pandocmd-cst", "@lezer/common", "@codemirror/legacy-modes"]) await visit(join("../coflat/node_modules", name));
+for (const name of ["katex", "pandocmd-cst", "@lezer/common", "@codemirror/legacy-modes"]) await visit(join("vendor/coflat/node_modules", name));
 for (const name of ["LICENSE", "Pandoc-LICENSE", "Zed-Pandoc-LICENSE"]) {
   notices.push(`CodeEditSourceEditor / Pandoc Markdown (${name})\n${await readFile(join("Packages/CodeEditSourceEditor", name), "utf8")}`);
 }

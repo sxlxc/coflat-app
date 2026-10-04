@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 bun run build:web
-swift build
+swift build --force-resolved-versions
 APP="$PWD/build/CoflatTests.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 BIN_DIR="$(swift build --show-bin-path)"

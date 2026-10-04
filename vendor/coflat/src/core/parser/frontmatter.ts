@@ -1,0 +1,541 @@
+/**
+ * YAML frontmatter parser for Coflat documents.
+ *
+ * Uses the standard `yaml` npm package for parsing. Markdown boundary
+ * detection comes from the authoritative Pandoc CST.
+ */
+
+import { PandocParser, type SyntaxTree } from "pandocmd-cst";
+import { parse as parseYaml } from "yaml";
+
+export interface BlockConfig {
+  /**
+   * Counter group name. Semantics:
+   * - `string` — use this counter group (e.g. `"theorem"`)
+   * - `null` — explicitly remove counter group (own counter)
+   * - `undefined` — not specified; inherit from existing/built-in plugin
+   */
+  counter?: string | null;
+  numbered?: boolean;
+  title?: string;
+}
+
+/** How numbered blocks are counted across the document. */
+export type NumberingScheme = "global" | "grouped";
+
+type FrontmatterTextList = string | string[];
+
+interface FrontmatterAffiliation {
+  id?: string;
+  ref?: string;
+  name?: string;
+  department?: string;
+  group?: string;
+  city?: string;
+  state?: string;
+  country?: string;
+  url?: string;
+  [key: string]: unknown;
+}
+
+type FrontmatterAffiliationValue =
+  | string
+  | FrontmatterAffiliation
+  | Array<string | FrontmatterAffiliation>;
+
+interface FrontmatterAuthor {
+  id?: string;
+  name?: string | Record<string, unknown>;
+  email?: string;
+  phone?: string;
+  fax?: string;
+  url?: string;
+  degrees?: FrontmatterTextList;
+  orcid?: string;
+  note?: string;
+  acknowledgements?: string;
+  funding?: string;
+  corresponding?: boolean;
+  affiliation?: FrontmatterAffiliationValue;
+  "affiliation-url"?: string;
+  [key: string]: unknown;
+}
+
+type FrontmatterAuthorValue =
+  | string
+  | FrontmatterAuthor
+  | Array<string | FrontmatterAuthor>;
+
+type FrontmatterCopyright =
+  | string
+  | {
+    statement?: string;
+    holder?: string;
+    year?: string | number | Array<string | number>;
+    [key: string]: unknown;
+  };
+
+type FrontmatterLicense =
+  | string
+  | {
+    text?: string;
+    type?: string;
+    url?: string;
+    [key: string]: unknown;
+  };
+
+type FrontmatterCitation = boolean | Record<string, unknown>;
+
+interface FrontmatterTitleBlockConfig {
+  style?: string;
+  banner?: boolean | string;
+  bannerColor?: string;
+  labels?: {
+    author?: string;
+    affiliation?: string;
+    description?: string;
+    published?: string;
+    doi?: string;
+  };
+}
+
+export interface FrontmatterConfig {
+  title?: string;
+  subtitle?: string;
+  description?: string;
+  date?: string;
+  doi?: string;
+  author?: FrontmatterAuthorValue;
+  affiliations?: FrontmatterAffiliationValue;
+  keywords?: string[];
+  funding?: string;
+  acknowledgements?: string;
+  relatedversion?: string;
+  copyright?: FrontmatterCopyright;
+  license?: FrontmatterLicense;
+  citation?: FrontmatterCitation;
+  googleScholar?: boolean;
+  dateFormat?: string;
+  titleBlock?: FrontmatterTitleBlockConfig;
+  titlerunning?: string;
+  authorrunning?: string;
+  category?: string;
+  ccsdesc?: Array<Record<string, unknown>>;
+  bibliography?: string;
+  csl?: string;
+  /**
+   * Pandoc `nocite:` metadata — citation keys included in the bibliography
+   * without an in-text citation. Accepts a single key, a comma/semicolon
+   * separated string, or a list; keys are normalized to bare ids (no leading
+   * `@`), and the Pandoc `@*` wildcard is preserved as `"*"`.
+   */
+  nocite?: string[];
+  latex?: {
+    bibliography?: string;
+    csl?: string;
+    template?: string;
+  };
+  /**
+   * Numbering scheme for theorem-like blocks.
+   * - "global": all numbered blocks share one counter (blog style)
+   * - "grouped": separate counters per group (default, academic style)
+   */
+  numbering?: NumberingScheme;
+  /**
+   * Per-plugin block configuration overrides.
+   *
+   * Keys are plugin class names (e.g. `"theorem"`, `"lemma"`). Values are
+   * either:
+   * - `true` / `false` — enable or disable the plugin for this document.
+   * - A `BlockConfig` object for fine-grained control:
+   *   - `numbered?: boolean` — override the plugin's default numbered setting.
+   *   - `counter?: string` — assign a shared counter group name; plugins with
+   *     the same `counter` value increment one shared sequence.
+   *   - `title?: string` — override the default display title for the label.
+   *
+   * Example YAML:
+   * ```yaml
+   * blocks:
+   *   theorem:
+   *     numbered: true
+   *     counter: theorem
+   *   lemma:
+   *     numbered: true
+   *     counter: theorem   # shares "Theorem 1, Lemma 2, …" counter
+   *   remark: false        # disable remark blocks entirely
+   * ```
+   */
+  blocks?: Record<string, boolean | BlockConfig>;
+  /**
+   * KaTeX macro definitions for this document.
+   *
+   * Keys are macro names (the leading backslash is optional, e.g. `"\\R"`
+   * and `"R"` both define `\\R`).
+   * Values are their LaTeX expansions (e.g. `"\\mathbb{R}"`). These are
+   * merged into the KaTeX `macros` option at render time and cached in the
+   * `mathMacrosField` StateField, which recomputes only when frontmatter
+   * changes.
+   *
+   * Example YAML:
+   * ```yaml
+   * math:
+   *   \R: \mathbb{R}
+   *   \N: \mathbb{N}
+   *   \norm: \left\lVert #1 \right\rVert
+   * ```
+   */
+  math?: Record<string, string>;
+  /**
+   * Folder for storing images relative to the document.
+   * When set, paste/drop/insert image operations save files here
+   * instead of using data URLs.
+   * Example: "assets" → images saved to `assets/image-name.png`
+   */
+  imageFolder?: string;
+}
+
+export interface FrontmatterResult {
+  /** Parsed configuration, or empty object if no frontmatter found. */
+  config: FrontmatterConfig;
+  /** Character offset where the frontmatter ends (after closing ---\n). -1 if none. */
+  end: number;
+  /** Structured parse status for diagnostics. */
+  status: FrontmatterStatus;
+}
+
+export type FrontmatterStatus =
+  | { readonly state: "missing" }
+  | { readonly state: "ok"; readonly end: number }
+  | {
+    readonly state: "error";
+    readonly kind: "parse";
+    readonly message: string;
+    readonly from: number;
+    readonly to: number;
+  };
+
+/**
+ * Extract the raw YAML text between `---` delimiters at the start of a document.
+ * Returns null if no frontmatter is present.
+ */
+export function isFrontmatterDelimiterLine(line: string): boolean {
+  return line.slice(0, 3) === "---" && line.slice(3).trim().length === 0;
+}
+
+export function extractRawFrontmatterFromTree(
+  tree: SyntaxTree,
+): { raw: string; end: number } | null {
+  const metadata = tree.topLevelBlocks()[0];
+  if (metadata?.kind !== "YamlMetadata") return null;
+  const delimiters = [...metadata.children()].filter(child => child.kind === "Delimiter");
+  const opener = delimiters[0];
+  const closer = delimiters.at(-1);
+  if (!opener || !closer || opener === closer) return null;
+
+  let rawFrom = opener.to;
+  const afterOpener = opener.nextSibling();
+  if (afterOpener?.kind === "LineEnding") rawFrom = afterOpener.to;
+  let rawTo = closer.from;
+  if (tree.text.slice(Math.max(rawFrom, rawTo - 2), rawTo) === "\r\n") rawTo -= 2;
+  else if (rawTo > rawFrom && /[\r\n]/.test(tree.text.charAt(rawTo - 1))) rawTo--;
+  return { raw: tree.text.slice(rawFrom, rawTo), end: metadata.to };
+}
+
+export function extractRawFrontmatter(
+  doc: string,
+): { raw: string; end: number } | null {
+  return extractRawFrontmatterFromTree(new PandocParser().parse(doc));
+}
+
+/** Type guard for plain non-array objects from parsed YAML. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isStringRecordArray(value: unknown): value is Array<string | Record<string, unknown>> {
+  return Array.isArray(value) && value.every((item) => typeof item === "string" || isRecord(item));
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function metadataObjectOrString<T extends Record<string, unknown>>(
+  value: unknown,
+): string | T | undefined {
+  if (typeof value === "string") return value;
+  if (isRecord(value)) return value as T;
+  return undefined;
+}
+
+function metadataObjectStringOrList<T extends Record<string, unknown>>(
+  value: unknown,
+): string | T | Array<string | T> | undefined {
+  if (typeof value === "string") return value;
+  if (isRecord(value)) return value as T;
+  if (isStringRecordArray(value)) return value as Array<string | T>;
+  return undefined;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error && error.message ? error.message : "Invalid YAML frontmatter";
+}
+
+/** Convert a raw record to a typed BlockConfig, picking only known fields. */
+function toBlockConfig(raw: Record<string, unknown>): BlockConfig {
+  const config: BlockConfig = {};
+  // counter: string → use that group; null → explicitly remove group;
+  // absent/undefined → inherit from built-in (not set on config).
+  if (typeof raw["counter"] === "string") config.counter = raw["counter"];
+  else if (raw["counter"] === null) config.counter = null;
+  if (typeof raw["numbered"] === "boolean") config.numbered = raw["numbered"];
+  if (typeof raw["title"] === "string") config.title = raw["title"];
+  return config;
+}
+
+/**
+ * Validate and convert a raw `blocks` object from YAML into typed block config.
+ */
+function validateBlocks(
+  raw: Record<string, unknown>,
+): Record<string, boolean | BlockConfig> {
+  const blocks: Record<string, boolean | BlockConfig> = {};
+  for (const [name, value] of Object.entries(raw)) {
+    if (typeof value === "boolean") {
+      blocks[name] = value;
+    } else if (isRecord(value)) {
+      blocks[name] = toBlockConfig(value);
+    } else {
+      // Invalid scalar in blocks section — warn and ignore it so malformed
+      // frontmatter cannot silently enable or override a block.
+      const valueType = value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+      console.warn(
+        `[frontmatter] blocks.${name}: expected boolean or mapping, got ${valueType}. Ignoring entry.`,
+      );
+    }
+  }
+  return blocks;
+}
+
+/**
+ * Validate and normalize a raw `nocite` value from YAML into bare citation
+ * keys. Pandoc writes nocite as citations (`@key`, `@*`), so both string and
+ * list forms strip the leading `@`; string entries may hold several keys
+ * separated by commas or semicolons.
+ */
+function validateNocite(value: unknown): string[] | undefined {
+  const parts: string[] = [];
+  if (typeof value === "string") {
+    parts.push(...value.split(/[,;]/));
+  } else if (Array.isArray(value)) {
+    for (const entry of value) {
+      if (typeof entry === "string") parts.push(...entry.split(/[,;]/));
+    }
+  } else {
+    return undefined;
+  }
+
+  const keys: string[] = [];
+  for (const part of parts) {
+    const trimmed = part.trim();
+    const key = (trimmed.startsWith("@") ? trimmed.slice(1) : trimmed).trim();
+    if (key.length > 0 && !keys.includes(key)) keys.push(key);
+  }
+  return keys.length > 0 ? keys : undefined;
+}
+
+/**
+ * Validate and convert a raw `math` object from YAML into string key-value pairs.
+ */
+function validateMath(raw: Record<string, unknown>): Record<string, string> {
+  const math: Record<string, string> = {};
+  for (const [macro, expansion] of Object.entries(raw)) {
+    if (typeof expansion !== "string") continue;
+    const macroName = macro.startsWith("\\") ? macro : `\\${macro}`;
+    math[macroName] = expansion;
+  }
+  return math;
+}
+
+/**
+ * Parse YAML frontmatter from a document string into a typed config.
+ *
+ * Uses the standard `yaml` npm package for parsing. The `extractRawFrontmatter`
+ * function handles `---` boundary detection, then `YAML.parse()` handles the
+ * actual YAML parsing — correctly handling quoted keys, escape sequences, etc.
+ *
+ * Returns the parsed config and the character offset where the frontmatter
+ * ends. If no frontmatter is found, returns an empty config and end = -1.
+ */
+export function parseFrontmatter(doc: string): FrontmatterResult {
+  return parseExtractedFrontmatter(extractRawFrontmatter(doc));
+}
+
+/** Parse the YAML body whose Markdown extent is owned by an existing CST. */
+export function parseFrontmatterFromTree(tree: SyntaxTree): FrontmatterResult {
+  return parseExtractedFrontmatter(extractRawFrontmatterFromTree(tree));
+}
+
+function parseExtractedFrontmatter(
+  extracted: { raw: string; end: number } | null,
+): FrontmatterResult {
+  if (!extracted) {
+    return { config: {}, end: -1, status: { state: "missing" } };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(extracted.raw);
+  } catch (error: unknown) {
+    // Frontmatter is parsed on every keystroke, so malformed YAML is expected
+    // while editing. Degrade to empty config and let diagnostics surface it.
+    return {
+      config: {},
+      end: extracted.end,
+      status: {
+        state: "error",
+        kind: "parse",
+        message: errorMessage(error),
+        from: 0,
+        to: extracted.end,
+      },
+    };
+  }
+
+  if (!isRecord(parsed)) {
+    return { config: {}, end: extracted.end, status: { state: "ok", end: extracted.end } };
+  }
+
+  const raw = parsed;
+  const config: FrontmatterConfig = {};
+
+  // String fields
+  for (const key of [
+    "title",
+    "subtitle",
+    "description",
+    "date",
+    "doi",
+    "funding",
+    "acknowledgements",
+    "relatedversion",
+    "titlerunning",
+    "authorrunning",
+    "category",
+    "bibliography",
+    "csl",
+  ] as const) {
+    if (typeof raw[key] === "string") config[key] = raw[key] as string;
+  }
+
+  // Quarto-compatible article metadata aliases and display options.
+  const author = metadataObjectStringOrList<FrontmatterAuthor>(raw["author"] ?? raw["authors"]);
+  if (author !== undefined) config.author = author;
+
+  const affiliations = metadataObjectStringOrList<FrontmatterAffiliation>(
+    raw["affiliations"] ?? raw["affiliation"],
+  );
+  if (affiliations !== undefined) config.affiliations = affiliations;
+
+  if (isStringArray(raw["keywords"])) config.keywords = raw["keywords"];
+
+  const copyright = metadataObjectOrString<Exclude<FrontmatterCopyright, string>>(raw["copyright"]);
+  if (copyright !== undefined) config.copyright = copyright;
+
+  const license = metadataObjectOrString<Exclude<FrontmatterLicense, string>>(raw["license"]);
+  if (license !== undefined) config.license = license;
+
+  const citation = raw["citation"];
+  if (typeof citation === "boolean" || isRecord(citation)) config.citation = citation;
+
+  if (typeof raw["google-scholar"] === "boolean") config.googleScholar = raw["google-scholar"];
+  if (typeof raw["date-format"] === "string") config.dateFormat = raw["date-format"];
+  const titleBlock: FrontmatterTitleBlockConfig = {};
+  if (typeof raw["title-block-style"] === "string") {
+    titleBlock.style = raw["title-block-style"];
+  }
+  const titleBlockBanner = raw["title-block-banner"];
+  if (typeof titleBlockBanner === "boolean" || typeof titleBlockBanner === "string") {
+    titleBlock.banner = titleBlockBanner;
+  }
+  if (typeof raw["title-block-banner-color"] === "string") {
+    titleBlock.bannerColor = raw["title-block-banner-color"];
+  }
+  for (const [yamlKey, configKey] of [
+    ["author-title", "author"],
+    ["affiliation-title", "affiliation"],
+    ["description-title", "description"],
+    ["published-title", "published"],
+    ["doi-title", "doi"],
+  ] as const) {
+    if (typeof raw[yamlKey] === "string") {
+      titleBlock.labels = {
+        ...titleBlock.labels,
+        [configKey]: raw[yamlKey],
+      };
+    }
+  }
+  if (
+    titleBlock.style !== undefined ||
+    titleBlock.banner !== undefined ||
+    titleBlock.bannerColor !== undefined ||
+    titleBlock.labels !== undefined
+  ) {
+    config.titleBlock = titleBlock;
+  }
+  if (Array.isArray(raw["ccsdesc"]) && raw["ccsdesc"].every(isRecord)) {
+    config.ccsdesc = raw["ccsdesc"];
+  }
+
+  // LaTeX export options.
+  const latex = raw["latex"];
+  if (isRecord(latex)) {
+    const latexConfig: NonNullable<FrontmatterConfig["latex"]> = {};
+    if (typeof latex["bibliography"] === "string") {
+      latexConfig.bibliography = latex["bibliography"];
+    }
+    if (typeof latex["template"] === "string") {
+      latexConfig.template = latex["template"];
+    }
+    if (typeof latex["csl"] === "string") {
+      latexConfig.csl = latex["csl"];
+    }
+    if (Object.keys(latexConfig).length > 0) {
+      config.latex = latexConfig;
+    }
+  }
+
+  // Pandoc nocite metadata
+  const nocite = validateNocite(raw["nocite"]);
+  if (nocite) config.nocite = nocite;
+
+  // Numbering enum
+  const numbering = raw["numbering"];
+  if (numbering === "global" || numbering === "grouped") {
+    config.numbering = numbering;
+  }
+
+  // Image folder (support both kebab-case and camelCase)
+  const imageFolder = raw["image-folder"] ?? raw["imageFolder"];
+  if (typeof imageFolder === "string") config.imageFolder = imageFolder;
+
+  // Blocks section
+  const blocks = raw["blocks"];
+  if (isRecord(blocks)) {
+    const validated = validateBlocks(blocks);
+    if (Object.keys(validated).length > 0) {
+      config.blocks = validated;
+    }
+  }
+
+  // Math macros section
+  const math = raw["math"];
+  if (isRecord(math)) {
+    const validated = validateMath(math);
+    if (Object.keys(validated).length > 0) {
+      config.math = validated;
+    }
+  }
+
+  return { config, end: extracted.end, status: { state: "ok", end: extracted.end } };
+}

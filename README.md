@@ -1,25 +1,36 @@
 # Coflat for macOS
 
-A small native macOS 27 application for the sibling Coflat Pandoc Markdown editor. Swift/AppKit owns windows, document tabs, folders, and persistence; system WebKit hosts Coflat's CST-backed Markdown mode. A native Swift/AppKit code editor provides source editing and Tree-sitter syntax highlighting.
+A small native macOS 27 application for the Coflat Pandoc Markdown editor. Swift/AppKit owns windows, document tabs, folders, and persistence; system WebKit hosts Coflat's CST-backed Markdown mode. A native Swift/AppKit code editor provides source editing and Tree-sitter syntax highlighting.
 
 The app runs entirely from its bundle. Bun, Node, Pandoc, a web server, and the source checkout are not runtime requirements.
 
 ## Build and run
 
-Requires Apple Silicon, macOS 27, the macOS 27 command-line tools with Swift 6.4, and Bun 1.4.2. The `coflat` checkout must be beside `coflat-app`.
+Requires Apple Silicon, macOS 27 or later, the macOS 27 SDK with Swift 6.4, Bun 1.4.2, and Node.js 22.12 or later (for the Vite/TypeScript build tools). Apple Command Line Tools are sufficient; full Xcode and a developer signing account are not required. This is a macOS app and cannot be compiled on Linux or Windows.
+
+Clone this repository normally, then run the following from its root. No sibling repositories, submodule initialization, private Git credentials, or prebuilt editor files are needed. The first build needs internet access to download public npm and Swift package dependencies.
 
 ```sh
-cd coflat-app
 bun install --frozen-lockfile
 bun run build
 open build/Coflat.app
 ```
 
-The build refreshes Coflat's public distribution, bundles its exported editor/styles and runtime peers, compiles an optimized Swift executable, generates the app icon, collects license notices, and ad-hoc signs `build/Coflat.app`. You can move that app to another folder on this Mac. It does not require full Xcode or a developer signing account.
+The build installs the vendored editor's dependencies, builds its public distribution, bundles its exported editor/styles and runtime peers, compiles an optimized Swift executable, generates the app icon, collects dependency notices, and ad-hoc signs `build/Coflat.app`. You can move that app to another folder on this Mac.
 
-Native compilation, the web pipeline, and icon generation run in parallel. SwiftPM also parallelizes compilation using its default job count for the machine and reuses `.build` outputs on subsequent builds. The web pipeline refreshes the sibling distribution before typechecking and bundling the app. The icon is cached in `.build/Coflat.icns` and regenerated when `scripts/icon.swift` changes or the cached file is removed. Packaging and signing wait for all build steps to succeed.
+Native compilation, the web pipeline, and icon generation run in parallel. SwiftPM also parallelizes compilation using its default job count for the machine and reuses `.build` outputs on subsequent builds. The web pipeline refreshes `vendor/coflat/dist` before typechecking and bundling the app. The icon is cached in `.build/Coflat.icns` and regenerated when `scripts/icon.swift` changes or the cached file is removed. Packaging and signing wait for all build steps to succeed.
 
-The frontend resolves `@chaoxu/coflat` to the sibling's **public `dist` entrypoints**, using Vite aliases and a TypeScript path mapping. It never imports Coflat's private editor/parser sources. Runtime peers are deduplicated in the app bundle. The sibling's lockfile pins its bundled parser and KaTeX patch; this project's lockfile pins the host and external peers.
+The frontend resolves `@chaoxu/coflat` to the vendored editor's **public `dist` entrypoints**, using Vite aliases and a TypeScript path mapping. It never imports Coflat's private editor/parser sources. Runtime peers are deduplicated in the app bundle.
+
+## Dependencies and source layout
+
+- `vendor/coflat/` contains the editor build inputs, including its nested `pandocmd-cst` parser snapshot and KaTeX patch. [UPSTREAM.md](vendor/coflat/UPSTREAM.md) records the exact source revision and update procedure.
+- `Packages/CodeEditSourceEditor/` and `Packages/CodeEditTextView/` contain the patched native editor sources. Their `UPSTREAM.md` files record revisions and local changes.
+- `bun.lock` pins the app's JavaScript dependencies; `vendor/coflat/bun.lock` pins the editor's dependencies. Builds install both with `--frozen-lockfile`.
+- `Package.resolved` pins the remaining public Swift packages. Build and test scripts require these recorded versions. After intentionally changing Swift dependencies, run `swift package resolve` and commit the updated lockfile.
+- `Sources/` contains the native app and document core; `web/` contains the WebKit host bridge; `scripts/` contains build and verification tools.
+
+Keep vendored sources and lockfiles in version control. `node_modules/`, `vendor/coflat/dist/`, `.build/`, `web-dist/`, and `build/` are generated and ignored. To troubleshoot toolchain selection, check `swift --version`, `xcrun --sdk macosx --show-sdk-version`, `bun --version`, and `node --version`.
 
 ## Use
 
@@ -58,12 +69,14 @@ Selecting an already-open standalone document from a project workspace adopts th
 ## Verification
 
 ```sh
+bun install --frozen-lockfile # Once after cloning, or after app dependency changes
 bun run check              # TypeScript, bridge tests, native Swift Testing
+bun run build              # Release app bundle
 bun run test:integration   # Launches an isolated native test app and real WKWebViews
 python3 scripts/measure-launch.py # Ten fresh-process launch and memory samples
 ```
 
-Native tests use Swift Testing and SwiftPM's default build system without an Xcode project. Test-only entrypoints are excluded from release builds.
+`bun run typecheck`, `bun run check`, `bun run build:web`, and `bun run test:integration` build the vendored editor automatically, so they work before a release build. `bun run build:editor` rebuilds only the editor distribution. Native tests use Swift Testing and SwiftPM's default build system without an Xcode project. Test-only entrypoints are excluded from release builds. Integration tests and launch measurements require a logged-in macOS graphical session; launch measurements also require Python 3 and `build/CoflatTests.app`, produced by `bun run test:integration`.
 
 Integration fixtures exercise empty folder workspaces, asynchronous sidebar refresh, 650/850/1200-point layouts, native toolbar/tab layout, titlebar drag handling, actual bundle loading, CST/source agreement, Unicode, undo/redo, CRLF saving, tabs, renderer recovery, stale RPC cancellation, stalled-save protection, recovery copies, workspace adoption, session restoration, external edits/conflicts, Save As, local bibliography/images, search, a roughly 700 KB paper, and release of closed window controllers. They write compositor screenshots of the app's own windows under `build/test-results`, verify the native toolbar blur responds to document content and the inactive toolbar stays visibly brighter than the sidebar, and report measured typing/bridge times. Recovery storage and preferences are isolated from the production app, and AppKit window restoration is disabled for tests. A compositor-only toolbar assertion is reported at the end rather than preventing later persistence tests from running.
 

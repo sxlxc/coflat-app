@@ -8,7 +8,7 @@
     "skipLibCheck": true,
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "types": ["bun", "vite/client"],
-    "paths": { "@chaoxu/coflat": ["../coflat/dist/editor.d.ts"] }
+    "paths": { "@chaoxu/coflat": ["./vendor/coflat/dist/editor.d.ts"] }
   },
   "include": ["web", "vite.config.ts"]
 }

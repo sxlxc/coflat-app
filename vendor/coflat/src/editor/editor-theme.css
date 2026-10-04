@@ -1,0 +1,51 @@
+@import "../core/document-surface.css";
+
+.cm-editor {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.cm-scroller {
+  align-items: flex-start;
+  display: flex;
+  height: 100%;
+  overflow: auto;
+}
+
+.cm-content {
+  box-sizing: border-box;
+  display: block;
+  flex: 1 0 auto;
+  min-height: 100%;
+  outline: none;
+  white-space: pre;
+}
+
+.cm-content[contenteditable="true"] {
+  -webkit-user-modify: read-write-plaintext-only;
+}
+
+.cm-lineWrapping {
+  overflow-wrap: anywhere;
+  white-space: break-spaces;
+  word-break: break-word;
+}
+
+.cm-line {
+  display: block;
+}
+
+.cf-cst-code-block {
+  background: var(--cf-subtle);
+}
+
+.cf-cst-math-preview {
+  background: var(--cf-bg);
+}
+
+.cf-math-inline.cf-cst-math-preview {
+  border: 0;
+  box-shadow: none;
+}

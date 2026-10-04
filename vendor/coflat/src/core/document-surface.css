@@ -1,0 +1,195 @@
+:root,
+.cf-theme-scope {
+  --cf-bg: #ffffff;
+  --cf-fg: #202124;
+  --cf-muted: #6b7280;
+  --cf-border: #d6d9de;
+  --cf-subtle: #f5f6f8;
+  --cf-accent: #3157a4;
+  --cf-syntax-keyword: #7541a5;
+  --cf-syntax-string: #27683d;
+  --cf-syntax-number: #945c17;
+  --cf-selection: rgb(180, 215, 255);
+  --cf-content-font: KaTeX_Main, ui-serif, serif;
+  --cf-code-font: Monaco, "DejaVu Sans Mono", Consolas, monospace;
+  --cf-base-font-size: 18px;
+  --cf-line-height: 1.4;
+  --cf-content-max-width: 800px;
+  --cf-doc-content-padding-block-start: 24px;
+  --cf-doc-content-padding-block-end: 24px;
+  --cf-doc-content-padding-inline: 48px;
+  --cf-content-padding: var(--cf-doc-content-padding-block-start)
+    var(--cf-doc-content-padding-inline)
+    var(--cf-doc-content-padding-block-end);
+  --cf-paper-title-size: 1.728em;
+  --cf-paper-title-weight: 400;
+  --cf-h1-size: 1.44em;
+  --cf-h1-weight: 700;
+  --cf-h2-size: 1.2em;
+  --cf-h2-weight: 700;
+  --cf-h3-size: 1em;
+  --cf-h3-weight: 700;
+  --cf-h4-size: 1em;
+  --cf-h4-weight: 700;
+  --cf-h5-size: 1em;
+  --cf-h5-weight: 700;
+  --cf-h6-size: 1em;
+  --cf-h6-weight: 400;
+  --cf-table-border: var(--cf-border);
+  --cf-table-header-border: var(--cf-border);
+  --cf-table-cell-padding: 0.45em 0.7em;
+  --cf-table-font-size: 0.9em;
+  --cf-table-line-height: 1.45;
+}
+
+[data-theme="dark"],
+.cf-theme-scope[data-theme="dark"] {
+  --cf-bg: #191a1d;
+  --cf-fg: #e8eaed;
+  --cf-muted: #9aa0a6;
+  --cf-border: #3c4043;
+  --cf-subtle: #24262a;
+  --cf-accent: #9db8ff;
+  --cf-syntax-keyword: #cfabf5;
+  --cf-syntax-string: #9dceaa;
+  --cf-syntax-number: #e5bc85;
+  --cf-selection: rgba(157, 184, 255, 0.24);
+}
+
+.cf-doc-surface {
+  background: var(--cf-bg);
+  color: var(--cf-fg);
+}
+
+.cf-doc-flow {
+  font-size: var(--cf-base-font-size);
+  font-family: var(--cf-content-font);
+  line-height: var(--cf-line-height);
+}
+
+.cf-doc-title {
+  cursor: text;
+  font-size: var(--cf-paper-title-size);
+  font-style: normal;
+  font-weight: var(--cf-paper-title-weight);
+  line-height: 1.2;
+  margin: 0.35em 0 0.8em;
+  text-align: center;
+  user-select: text;
+}
+
+.cf-doc-flow .cf-doc-heading--h1 {
+  font-size: var(--cf-h1-size);
+  font-weight: var(--cf-h1-weight);
+}
+
+.cf-doc-flow .cf-doc-heading--h2 {
+  font-size: var(--cf-h2-size);
+  font-weight: var(--cf-h2-weight);
+}
+
+.cf-doc-flow .cf-doc-heading--h3 {
+  font-size: var(--cf-h3-size);
+  font-weight: var(--cf-h3-weight);
+}
+
+.cf-doc-flow .cf-doc-heading--h4 {
+  font-size: var(--cf-h4-size);
+  font-weight: var(--cf-h4-weight);
+}
+
+.cf-doc-flow .cf-doc-heading--h5 {
+  font-size: var(--cf-h5-size);
+  font-weight: var(--cf-h5-weight);
+}
+
+.cf-doc-flow .cf-doc-heading--h6 {
+  font-size: var(--cf-h6-size);
+  font-weight: var(--cf-h6-weight);
+}
+
+.cf-doc-inline-math,
+.cf-math-inline {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: baseline;
+}
+
+.cf-doc-inline-math .katex,
+.cf-doc-display-math .katex {
+  font-size: 1em;
+}
+
+.cf-doc-display-math,
+.cf-math-display {
+  box-sizing: border-box;
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 0.35em 0;
+  text-align: center;
+}
+
+.cf-math-display-content {
+  display: inline-block;
+  max-width: 100%;
+}
+
+.cf-math-display-numbered {
+  align-items: center;
+  column-gap: 0.75em;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-width: 0;
+  overflow: hidden;
+  width: 100%;
+}
+
+.cf-math-display-numbered .cf-math-display-content {
+  justify-self: center;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.cf-math-display-number {
+  font-variant-numeric: tabular-nums;
+  justify-self: end;
+  white-space: nowrap;
+}
+
+.cf-doc-flow .cf-doc-table-block {
+  border-collapse: collapse;
+  font-size: var(--cf-table-font-size);
+  margin: 0;
+  width: 100%;
+}
+
+.cf-doc-flow .cf-doc-table-cell {
+  border: 1px solid var(--cf-table-border);
+  line-height: var(--cf-table-line-height);
+  overflow-wrap: anywhere;
+  padding: var(--cf-table-cell-padding);
+  text-align: left;
+  vertical-align: top;
+  word-break: normal;
+}
+
+.cf-doc-flow .cf-doc-table-header {
+  border-bottom: 2px solid var(--cf-table-header-border);
+  font-weight: 700;
+}
+
+.cf-math-error {
+  color: #b42318;
+  font-family: var(--cf-code-font);
+  white-space: pre-wrap;
+}
+
+@media (max-width: 720px) {
+  :root,
+  .cf-theme-scope {
+    --cf-doc-content-padding-block-start: 18px;
+    --cf-doc-content-padding-block-end: 18px;
+    --cf-doc-content-padding-inline: 20px;
+  }
+}

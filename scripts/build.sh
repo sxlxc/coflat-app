@@ -2,14 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
-if [[ ! -d node_modules ]]; then bun install --frozen-lockfile; fi
+bun install --frozen-lockfile
 
 # Native compilation and icon generation are independent of the web pipeline.
 # Drain background work on failures too; never package partial outputs.
 trap 'wait' EXIT
 # Distributed grammar binaries do not ship their original debug object files.
 # A release app needs no dSYM; keep debug builds fully symbolicated.
-swift build -c release -debug-info-format none &
+swift build --force-resolved-versions -c release -debug-info-format none &
 native_pid=$!
 ICON="$ROOT/.build/Coflat.icns"
 (
@@ -21,9 +21,7 @@ ICON="$ROOT/.build/Coflat.icns"
 ) &
 icon_pid=$!
 
-# Refresh the sibling's public build; never bundle its private source entrypoints.
-(cd ../coflat && if [[ ! -d node_modules ]]; then bun install --frozen-lockfile; fi && bun run build)
-bun run typecheck
+# Build the vendored editor's public distribution, then the app frontend.
 bun run build:web
 wait "$native_pid"
 wait "$icon_pid"
@@ -43,7 +41,7 @@ done
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 rm -rf "$APP/Contents/Resources/Web"
 cp -R web-dist "$APP/Contents/Resources/Web"
-cp ../coflat/LICENSE "$APP/Contents/Resources/Coflat-LICENSE"
+cp vendor/coflat/LICENSE "$APP/Contents/Resources/Coflat-LICENSE"
 cp "$ICON" "$APP/Contents/Resources/Coflat.icns"
 bun scripts/licenses.ts "$APP/Contents/Resources/Third-Party-Notices.txt"
 codesign --force --sign - --timestamp=none "$APP"
