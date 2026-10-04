@@ -1,7 +1,7 @@
 # Coflat editor build inputs
 
 Vendored from `chaoxu/coflat` at revision
-`cc5e2faa052d4d13f0514be23f6414c29e8f6de4` (package version `2.1.1`).
+`4fa8bd4fb5cabc17ee579ec3322dafe768977081` (package version `2.1.1`).
 This snapshot was exported from the local Coflat Git repository at that commit;
 building this app does not require access to that repository or any sibling checkout.
 
