@@ -1,24 +1,25 @@
 # Coflat editor build inputs
 
-Vendored from `chaoxu/coflat` at revision
-`4fa8bd4fb5cabc17ee579ec3322dafe768977081` (package version `2.1.1`).
-This snapshot was exported from the local Coflat Git repository at that commit;
-building this app does not require access to that repository or any sibling checkout.
+Repository: `https://github.com/chaoxu/coflat.git`
+Revision: `02deaf2b480ff8ff3a429503071ba780a3b3b909`
+Requested ref: `02deaf2b480ff8ff3a429503071ba780a3b3b909`
 
-The copied files are unmodified upstream build inputs: `src/`, `vendor/`,
-`patches/`, `editor.ts`, `numeric.ts`, `latex.ts`, `tsconfig.json`,
-`tsconfig.editor.json`, `vite.editor.config.ts`,
-`scripts/editor-package-manifest.mjs`, `package.json`, `bun.lock`, and `LICENSE`.
-The nested `vendor/pandocmd-cst` snapshot and KaTeX patch are required inputs.
-Generated `dist/` and `node_modules/` are deliberately excluded.
+This is an unmodified build-input snapshot exported with Git. Builds do not
+require SSH access or a sibling checkout. The upstream lockfile, nested
+`vendor/pandocmd-cst` snapshot, and KaTeX patch are included together.
+Generated `dist/` and `node_modules/` are excluded from version control.
 
-This is a build-input snapshot, not the full upstream development checkout.
-Only the upstream `build` script is used here; other upstream package scripts
-may refer to tooling or fixtures that are not included. The app consumes the
-generated public distribution, not private editor sources.
+Only the upstream build script is used here; other package scripts may require
+files outside this snapshot. The app consumes the public distribution.
 
-To update, export the same paths from a tested upstream commit, replacing this
-snapshot (including removed files), then record the new revision above. Keep the
-upstream lockfile, parser snapshot, and patches together. If the build starts
-using additional files, include those too. Run `bun run check`, `bun run build`,
-and `bun run test:integration` from the app root after updating.
+Run `bun run update:coflat` from the app root to fetch the latest upstream
+`dev` commit, or `bun run update:coflat -- <commit-or-ref>` to pin a specific
+revision. Set `COFLAT_UPSTREAM_REPO` to override the upstream repository URL.
+The export paths are maintained in `scripts/update-coflat.sh`.
+The updater replaces the snapshot, including removed files, and refuses local
+vendor edits unless `--discard-local-changes` is passed before the revision.
+Make editor changes upstream, then update this snapshot.
+
+After updating, run `bun run check`, `bun run build`, and
+`bun run test:integration`. Review and commit the vendor diff and this file
+together in the app repository.

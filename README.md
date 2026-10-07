@@ -32,6 +32,8 @@ The frontend resolves `@chaoxu/coflat` to the vendored editor's **public `dist` 
 
 Keep vendored sources and lockfiles in version control. `node_modules/`, `vendor/coflat/dist/`, `.build/`, `web-dist/`, and `build/` are generated and ignored. To troubleshoot toolchain selection, check `swift --version`, `xcrun --sdk macosx --show-sdk-version`, `bun --version`, and `node --version`.
 
+Update Coflat with `bun run update:coflat`, which fetches `dev` from `https://github.com/chaoxu/coflat.git` (or `COFLAT_UPSTREAM_REPO` if set) and records the exact commit in `vendor/coflat/UPSTREAM.md`. To select a commit or branch, use `bun run update:coflat -- <commit-or-ref>`. The updater replaces the build-input snapshot and removes obsolete files; it refuses uncommitted vendor changes unless you pass `--discard-local-changes` before the revision. Make editor changes in the upstream repository, then update and commit the snapshot here. Validate updates with `bun run check`, `bun run build`, and `bun run test:integration`.
+
 ## Use
 
 - **Command-N:** new Markdown document. **Command-O:** open Markdown or UTF-8 text files. **Shift-Command-O:** open a project folder.

@@ -5,6 +5,7 @@
   "type": "module",
   "packageManager": "bun@1.4.2",
   "scripts": {
+    "update:coflat": "bash scripts/update-coflat.sh",
     "build": "bash scripts/build.sh",
     "build:editor": "bash scripts/build-editor.sh",
     "build:web": "bun run build:editor && tsc --noEmit && vite build",
