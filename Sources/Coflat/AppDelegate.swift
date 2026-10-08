@@ -219,7 +219,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             guard !entries.isEmpty || controller.markdown == nil else { return nil }
             return WindowSession(documents: entries, workspace: controller.workspace?.path,
                                  selectedFile: selected.markdown?.fileURL?.path, frame: NSStringFromRect(window.frame),
-                                 sidebarVisible: selected.fileSidebarVisible, expandedFolders: selected.expandedFolders)
+                                 sidebarVisible: selected.fileSidebarVisible, expandedFolders: selected.expandedFolders,
+                                 sidebarMode: selected.showingOutline ? "outline" : "files")
         }
         return sessions
     }

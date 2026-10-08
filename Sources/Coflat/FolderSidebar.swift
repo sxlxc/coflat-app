@@ -1,5 +1,29 @@
 import AppKit
 
+@MainActor
+private final class FolderExpansionState {
+    private static let workspaces = NSMapTable<NSString, FolderExpansionState>.strongToWeakObjects()
+    var paths: Set<String> = []
+    let sidebars = NSHashTable<FolderSidebar>.weakObjects()
+
+    static func forFolder(_ url: URL?) -> FolderExpansionState {
+        guard let url else { return FolderExpansionState() }
+        let key = url.path as NSString
+        if let state = workspaces.object(forKey: key) { return state }
+        let state = FolderExpansionState()
+        workspaces.setObject(state, forKey: key)
+        return state
+    }
+
+    func update(_ paths: Set<String>, from source: FolderSidebar? = nil) {
+        guard self.paths != paths else { return }
+        self.paths = paths
+        // Outline notifications arrive while AppKit is still changing rows.
+        // Only reconcile the other views; the source already has this change.
+        for sidebar in sidebars.allObjects where sidebar !== source { sidebar.restoreExpandedRows() }
+    }
+}
+
 private final class FileNode: NSObject {
     let url: URL
     let directory: Bool
@@ -16,13 +40,16 @@ final class FolderSidebar: NSViewController, NSOutlineViewDataSource, NSOutlineV
     private var watchers: [String: DispatchSourceFileSystemObject] = [:]
     private var refreshWork: DispatchWorkItem?
     private var changedDirectories: Set<String> = []
-    private var expandedPaths: Set<String> = []
+    private var expansionState = FolderExpansionState()
+    private var expandedPaths: Set<String> { expansionState.paths }
+    private var restoringExpansion = false
+    private var revealingSelection = false
     private var selectedURL: URL?
     private var generation = UUID()
     var openFile: ((URL) -> Void)?
     var expandedFolders: [String] { Array(expandedPaths).sorted() }
     func restoreExpandedFolders(_ paths: [String]) {
-        expandedPaths = Set(paths)
+        expansionState.update(Set(paths))
         restoreExpandedRows()
     }
     private var selecting = false
@@ -62,10 +89,14 @@ final class FolderSidebar: NSViewController, NSOutlineViewDataSource, NSOutlineV
 
     func setFolder(_ url: URL?) {
         loadViewIfNeeded()
+        let folder = url?.standardizedFileURL.resolvingSymlinksInPath()
+        let state = FolderExpansionState.forFolder(folder)
         dispose()
-        expandedPaths.removeAll()
+        expansionState = state
+        expansionState.sidebars.add(self)
         selectedURL = nil
-        root = url.map { FileNode($0.standardizedFileURL.resolvingSymlinksInPath(), directory: true) }
+        revealingSelection = false
+        root = folder.map { FileNode($0, directory: true) }
         heading.stringValue = url?.lastPathComponent.uppercased() ?? "OPEN A FOLDER"
         heading.toolTip = url?.path
         outline.reloadData()
@@ -154,11 +185,21 @@ final class FolderSidebar: NSViewController, NSOutlineViewDataSource, NSOutlineV
         invalidate(root)
     }
 
-    private func restoreExpandedRows() {
+    fileprivate func restoreExpandedRows() {
+        guard !restoringExpansion else { return }
+        restoringExpansion = true
+        let wasSelecting = selecting
+        selecting = true
+        defer { restoringExpansion = false; selecting = wasSelecting }
         var index = 0
         while index < outline.numberOfRows {
-            if let node = outline.item(atRow: index) as? FileNode, expandedPaths.contains(node.url.path) {
-                outline.expandItem(node)
+            if let node = outline.item(atRow: index) as? FileNode, node.directory {
+                if expandedPaths.contains(node.url.path) {
+                    outline.expandItem(node)
+                } else if outline.isItemExpanded(node) {
+                    revealingSelection = false
+                    outline.collapseItem(node)
+                }
             }
             index += 1
         }
@@ -172,12 +213,13 @@ final class FolderSidebar: NSViewController, NSOutlineViewDataSource, NSOutlineV
 
     func select(_ url: URL) {
         let url = url.standardizedFileURL.resolvingSymlinksInPath()
+        if selectedURL != url { revealingSelection = true }
         selectedURL = url
         if let selected = outline.item(atRow: outline.selectedRow) as? FileNode, selected.url == url { return }
         let wasSelecting = selecting
         selecting = true
         defer { selecting = wasSelecting }
-        if let root {
+        if revealingSelection, let root {
             var parent = root
             while let ancestor = children(parent).first(where: { $0.directory && url.path.hasPrefix($0.url.path + "/") }) {
                 outline.expandItem(ancestor)
@@ -187,7 +229,8 @@ final class FolderSidebar: NSViewController, NSOutlineViewDataSource, NSOutlineV
         for row in 0..<outline.numberOfRows {
             if let node = outline.item(atRow: row) as? FileNode, node.url == url {
                 outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-                outline.scrollRowToVisible(row)
+                if revealingSelection { outline.scrollRowToVisible(row) }
+                revealingSelection = false
                 return
             }
         }
@@ -242,13 +285,15 @@ final class FolderSidebar: NSViewController, NSOutlineViewDataSource, NSOutlineV
         openFile?(node.url)
     }
     func outlineViewItemDidExpand(_ notification: Notification) {
+        guard !restoringExpansion else { return }
         guard let node = notification.userInfo?["NSObject"] as? FileNode else { return }
-        expandedPaths.insert(node.url.path)
+        expansionState.update(expandedPaths.union([node.url.path]), from: self)
     }
     func outlineViewItemDidCollapse(_ notification: Notification) {
         guard let node = notification.userInfo?["NSObject"] as? FileNode else { return }
         guard !selecting else { return }
-        expandedPaths = expandedPaths.filter { $0 != node.url.path && !$0.hasPrefix(node.url.path + "/") }
+        revealingSelection = false
+        expansionState.update(expandedPaths.filter { $0 != node.url.path && !$0.hasPrefix(node.url.path + "/") }, from: self)
         cancelLoads(node)
         node.children = nil
         removeWatchers(under: node.url)
@@ -261,6 +306,7 @@ final class FolderSidebar: NSViewController, NSOutlineViewDataSource, NSOutlineV
     }
 
     func dispose() {
+        expansionState.sidebars.remove(self)
         generation = UUID()
         if let root { cancelLoads(root) }
         changedDirectories.removeAll()

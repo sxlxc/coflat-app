@@ -1,4 +1,5 @@
 import type { SearchState } from "./search";
+import type { EditorHeading } from "@chaoxu/coflat";
 
 export interface TextEdit {
   readonly from: number;
@@ -12,7 +13,8 @@ type MessagePayload =
   | { readonly type: "ready" | "initialized" }
   | { readonly type: "change"; readonly baseRevision: number; readonly revision: number; readonly changes: readonly TextEdit[] }
   | { readonly type: "resynchronize"; readonly revision: number; readonly source: string }
-  | { readonly type: "status"; readonly position: number; readonly line: number; readonly canUndo: boolean; readonly canRedo: boolean }
+  | { readonly type: "status"; readonly position: number; readonly line: number; readonly canUndo: boolean; readonly canRedo: boolean;
+      readonly revision: number; readonly outline?: readonly EditorHeading[] }
   | { readonly type: "textResource" | "imageResource"; readonly path: string }
   | { readonly type: "openLink"; readonly url: string }
   | { readonly type: "bibliography"; readonly status: unknown };

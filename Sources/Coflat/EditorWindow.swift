@@ -38,6 +38,8 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     private let sidebar = FolderSidebar()
     private let sidebarContainer = NSViewController()
     private(set) lazy var nativeSearch = NativeSearch(owner: self)
+    private(set) lazy var documentOutline = DocumentOutline(owner: self)
+    private(set) var showingOutline = false
     private var previousSidebarLayout: (visible: Bool, width: CGFloat)?
     private let split = NSSplitViewController()
     private var sidebarItem: NSSplitViewItem!
@@ -55,6 +57,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         didSet {
             if editorState != .ready { nativeSearch.editorUnavailable() }
             modeControl?.isEnabled = editorState == .ready && !switchingMode
+            documentOutline.setAvailable(editorState == .ready && !isCodeMode)
         }
     }
     var isReady: Bool { editorState == .ready }
@@ -141,7 +144,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         }
         sidebar.setFolder(workspace)
         sidebarContainer.view = NSView()
-        for child in [sidebar, nativeSearch] as [NSViewController] {
+        for child in [sidebar, nativeSearch, documentOutline] as [NSViewController] {
             sidebarContainer.addChild(child)
             child.view.translatesAutoresizingMaskIntoConstraints = false
             sidebarContainer.view.addSubview(child.view)
@@ -153,6 +156,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
             ])
         }
         nativeSearch.view.isHidden = true
+        documentOutline.view.isHidden = true
         sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarContainer)
         sidebarItem.minimumThickness = 200
         sidebarItem.maximumThickness = 360
@@ -254,7 +258,7 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
 
     var sidebarVisible: Bool { !sidebarItem.isCollapsed }
     var fileSidebarVisible: Bool { previousSidebarLayout?.visible ?? sidebarVisible }
-    var canToggleSidebar: Bool { workspace != nil || nativeSearch.isSearching }
+    var canToggleSidebar: Bool { workspace != nil || supportsCoflat || nativeSearch.isSearching }
     var expandedFolders: [String] { sidebar.expandedFolders }
 
     func showSearchResults(_ visible: Bool) {
@@ -266,8 +270,36 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
             if previous.width >= 200 { split.splitView.setPosition(previous.width, ofDividerAt: 0) }
             previousSidebarLayout = nil
         }
-        sidebar.view.isHidden = visible
-        nativeSearch.view.isHidden = !visible
+        updateSidebarViews()
+    }
+
+    private func updateSidebarViews() {
+        sidebar.view.isHidden = nativeSearch.isSearching || showingOutline
+        documentOutline.view.isHidden = nativeSearch.isSearching || !showingOutline
+        nativeSearch.view.isHidden = !nativeSearch.isSearching
+    }
+
+    @objc func showFiles(_ sender: Any?) { setSidebarOutline(false) }
+    @objc func showOutline(_ sender: Any?) { setSidebarOutline(true) }
+
+    private func setSidebarOutline(_ outline: Bool) {
+        showingOutline = outline && supportsCoflat
+        nativeSearch.setQuery("")
+        sidebarItem.isCollapsed = false
+        updateSidebarViews()
+        (NSApp.delegate as? AppDelegate)?.rememberSession()
+    }
+
+    func jumpToSection(_ from: Int, revision: Int, focus: Bool = true) {
+        guard isReady, !isCodeMode, let markdown else { return }
+        let session = markdown.mirror.session
+        Task { @MainActor in
+            do {
+                let jumped = try await call("return window.coflat.jumpToSection(from, revision, session)",
+                                           arguments: ["from": from, "revision": revision, "session": session]) as? Bool
+                if jumped == true && focus { focusEditor() }
+            } catch { markdown.presentError(error) }
+        }
     }
 
     func focusEditor() {
@@ -284,7 +316,9 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
                 window.setFrame(frame, display: true)
             }
         }
-        sidebarItem.isCollapsed = !session.sidebarVisible || workspace == nil
+        showingOutline = session.sidebarMode == "outline" && supportsCoflat
+        sidebarItem.isCollapsed = !session.sidebarVisible || (workspace == nil && !showingOutline)
+        updateSidebarViews()
         // Native tabs copy divider positions when selecting a window. Commit
         // the restored collapse geometry before that synchronization occurs.
         split.view.layoutSubtreeIfNeeded()
@@ -379,6 +413,10 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
                 markdown.position = body["position"] as? Int ?? markdown.position
                 canUndo = body["canUndo"] as? Bool ?? false
                 canRedo = body["canRedo"] as? Bool ?? false
+                let headings = try body["outline"].map {
+                    try JSONDecoder().decode([DocumentHeading].self, from: JSONSerialization.data(withJSONObject: $0))
+                }
+                documentOutline.update(headings: headings, position: markdown.position, revision: body["revision"] as? Int ?? 0)
                 updateStatus()
             case "textResource", "imageResource":
                 guard let path = body["path"] as? String else { throw DocumentError.inaccessibleResource }
@@ -621,11 +659,19 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     }
     @objc func openFolder(_ sender: Any?) { (NSApp.delegate as? AppDelegate)?.openFolder(sender) }
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.init("sidebarMenu"), .sidebarTrackingSeparator, .flexibleSpace] + (supportsCoflat ? [.init("editorMode")] : []) + [.init("search")]
+        [.init("sidebarMenu"), .sidebarTrackingSeparator] + (supportsCoflat ? [.init("section")] : [])
+            + [.flexibleSpace] + (supportsCoflat ? [.init("editorMode")] : []) + [.init("search")]
     }
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.flexibleSpace] + toolbarAllowedItemIdentifiers(toolbar) }
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         if identifier.rawValue == "search" { return nativeSearch.toolbarItem }
+        if identifier.rawValue == "section" {
+            let item = NSToolbarItem(itemIdentifier: identifier)
+            item.view = documentOutline.selector
+            item.label = "Section"
+            item.visibilityPriority = .high
+            return item
+        }
         if identifier.rawValue == "editorMode" {
             let item = NSToolbarItem(itemIdentifier: identifier)
             let control = NSSegmentedControl(labels: ["Coflat", "Code"], trackingMode: .selectOne,
@@ -655,6 +701,12 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
         toggle.image = NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: nil)
         menu.addItem(toggle)
         menu.addItem(.separator())
+        for (title, action) in [("Files", #selector(showFiles)), ("Table of Contents", #selector(showOutline))] {
+            let choice = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            choice.target = self
+            menu.addItem(choice)
+        }
+        menu.addItem(.separator())
         let open = NSMenuItem(title: "Open Folder…", action: #selector(openFolder), keyEquivalent: "")
         open.target = self
         open.image = NSImage(systemSymbolName: "folder.badge.plus", accessibilityDescription: nil)
@@ -667,6 +719,15 @@ final class EditorWindowController: NSWindowController, WKScriptMessageHandlerWi
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.items.first?.title = sidebarItem.isCollapsed ? "Show Sidebar" : "Hide Sidebar"
         menu.items.first?.isEnabled = canToggleSidebar
+        for item in menu.items {
+            if item.action == #selector(showFiles) {
+                item.isEnabled = workspace != nil
+                item.state = showingOutline ? .off : .on
+            } else if item.action == #selector(showOutline) {
+                item.isEnabled = supportsCoflat
+                item.state = showingOutline ? .on : .off
+            }
+        }
     }
 
     private func activateCodeEditor(selection: NSRange? = nil) {

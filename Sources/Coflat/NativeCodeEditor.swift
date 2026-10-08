@@ -89,9 +89,13 @@ final class NativeCodeEditor: NSObject, @preconcurrency TextViewCoordinator, @pr
         let count = controller.textView.textStorage.length
         let start = min(max(0, range.location), count)
         controller.setCursorPositions([.init(range: NSRange(location: start, length: min(range.length, count - start)))])
-        revealSelection()
+        revealSelection(positioned: true)
         // AppKit finishes mounting/resizing a new editor on the next run-loop turn.
-        DispatchQueue.main.async { [weak self] in self?.revealSelection() }
+        let selected = selection
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.disposed, self.selection == selected else { return }
+            self.revealSelection(positioned: true)
+        }
     }
 
     func focus() {
@@ -100,11 +104,25 @@ final class NativeCodeEditor: NSObject, @preconcurrency TextViewCoordinator, @pr
         revealSelection()
     }
 
-    private func revealSelection() {
+    private func revealSelection(positioned: Bool = false) {
         guard view.window != nil else { return }
         view.window?.contentView?.layoutSubtreeIfNeeded()
-        controller.textView.scrollToRange(selection)
-        controller.textView.scrollSelectionToVisible()
+        let textView = controller.textView!
+        textView.scrollToRange(selection)
+        textView.scrollSelectionToVisible()
+        guard positioned, let scroll = textView.enclosingScrollView else { return }
+        // Layout is virtualized; positioning can reveal wrapped lines whose
+        // measured height replaces an estimate. Settle that adjustment locally.
+        for _ in 0..<4 {
+            textView.layoutManager.layoutLines()
+            guard let caret = textView.layoutManager.rectForOffset(selection.location) else { break }
+            var bounds = scroll.contentView.bounds
+            bounds.origin.y = caret.midY - bounds.height * 0.625
+            let origin = scroll.contentView.constrainBoundsRect(bounds).origin
+            if abs(origin.y - scroll.contentView.bounds.minY) < 0.5 { break }
+            scroll.contentView.scroll(to: origin)
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
     }
     func setEditable(_ value: Bool) { controller.configuration.behavior.isEditable = value }
     func updateAppearance() {

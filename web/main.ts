@@ -1,4 +1,4 @@
-import { mountEditor, type MountedEditor } from "@chaoxu/coflat";
+import { mountEditor, type MountedEditor, type EditorHeading } from "@chaoxu/coflat";
 import { redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { EditorView, ViewPlugin } from "@codemirror/view";
 import type { ChangeSet } from "@codemirror/state";
@@ -30,6 +30,7 @@ declare global {
       searchPage(generation: number, version: number, offset: number): ReturnType<DocumentSearch["page"]>;
       selectSearch(index: number, generation: number, version: number): boolean;
       navigateSearch(direction: 1 | -1, generation: number): boolean;
+      jumpToSection(from: number, revision: number, session: string): boolean;
       appearance(dark: boolean): void;
       setTopInset(inset: number): void;
       notice(message: string, category?: string): void;
@@ -55,6 +56,7 @@ const bridgeTimings: number[] = [];
 let diagnostics = false;
 let topInset = 0;
 let contentTopPadding = 0;
+let sentOutline: readonly EditorHeading[] | undefined;
 const post = (message: NativeMessage): Promise<unknown> => window.webkit.messageHandlers.coflat.postMessage(message);
 
 const notices = new Map<string, string>();
@@ -100,13 +102,18 @@ function setTopInset(inset: number): void {
 function status(): void {
   clearTimeout(statusTimer);
   statusTimer = setTimeout(() => {
-    if (!view || !bridge) return;
+    if (!view || !bridge || !editor) return;
     const current = bridge;
     const head = view.state.selection.main.head;
+    const outline = editor.getOutline();
+    const changed = outline !== sentOutline;
+    sentOutline = outline;
     void post({
       type: "status", session: bridge.session, position: head,
       line: view.state.doc.lineAt(head).number,
       canUndo: undoDepth(view.state) > 0, canRedo: redoDepth(view.state) > 0,
+      revision: bridge.revision,
+      ...(changed ? { outline: outline.filter((heading) => heading.level <= 2) } : {}),
     }).catch((error: unknown) => { if (bridge === current) showNotice(String(error)); });
   }, 120);
 }
@@ -114,6 +121,7 @@ function status(): void {
 function initialize(initial: InitialDocument): void {
   root.inert = false;
   clearTimeout(statusTimer);
+  sentOutline = undefined;
   editor?.unmount();
   appearance(initial.dark);
   notices.clear();
@@ -147,7 +155,28 @@ function initialize(initial: InitialDocument): void {
       if (bridgeTimings.length > 200) bridgeTimings.shift();
     }
   };
-  const extensions = [search.extension, EditorView.scrollMargins.of(() => ({ top: topInset })), ViewPlugin.define((mounted) => {
+  const jumpMeasure = {};
+  const extensions = [search.extension, EditorView.scrollMargins.of(() => ({ top: topInset })),
+    // Explicit jumps use center; typing and arrow keys keep CM's nearest scrolling.
+    EditorView.scrollHandler.of((mounted, range, options) => {
+      if (options.y !== "center") return false;
+      const state = mounted.state;
+      // The handler runs during CM's write phase. Let CM reveal the target,
+      // then measure its final geometry in a read phase before positioning it.
+      mounted.requestMeasure({
+        key: jumpMeasure,
+        read(current) {
+          if (current.state.doc !== state.doc || !current.state.selection.eq(state.selection)) return null;
+          const caret = current.coordsAtPos(range.head, range.assoc || 1);
+          if (!caret) return null;
+          const scroll = current.scrollDOM;
+          const top = scroll.getBoundingClientRect().top + topInset;
+          return (caret.top + caret.bottom) / 2 - top - Math.max(0, scroll.clientHeight - topInset) * 0.625;
+        },
+        write(delta, current) { if (delta !== null) current.scrollDOM.scrollTop += delta; },
+      });
+      return false;
+    }), ViewPlugin.define((mounted) => {
     view = mounted;
     return { destroy() { if (view === mounted) view = null; } };
   })];
@@ -179,13 +208,12 @@ function initialize(initial: InitialDocument): void {
   });
   contentTopPadding = view ? parseFloat(getComputedStyle((view as EditorView).contentDOM).paddingTop) || 0 : 0;
   setTopInset(initial.topInset);
-  if (initial.position > 0) editor.scrollToPosition(initial.position, { select: true, center: true });
   if (initial.selection && view) {
     const mounted = view as EditorView;
     const from = Math.min(initial.selection.from, mounted.state.doc.length);
     const to = Math.min(initial.selection.to, mounted.state.doc.length);
-    mounted.dispatch({ selection: { anchor: from, head: to }, scrollIntoView: true });
-  }
+    mounted.dispatch({ selection: { anchor: from, head: to }, effects: EditorView.scrollIntoView(to, { y: "center" }) });
+  } else if (initial.position > 0) editor.scrollToPosition(initial.position, { select: true, center: true });
   editor.focus();
   void post({ type: "initialized", session: initial.session }).catch((error: unknown) => showNotice(String(error)));
   status();
@@ -252,6 +280,15 @@ window.coflat = {
   searchPage(generation, version, offset) { return search?.page(generation, version, offset) ?? null; },
   selectSearch(index, generation, version) { return search?.select(index, generation, version) ?? false; },
   navigateSearch(direction, generation) { return search?.navigate(direction, generation) ?? false; },
+  jumpToSection(from, revision, session) {
+    if (!editor || !bridge || session !== bridge.session || revision !== bridge.revision
+      || !editor.getOutline().some((heading) => heading.level <= 2 && heading.from === from)) {
+      status();
+      return false;
+    }
+    editor.scrollToPosition(from);
+    return true;
+  },
   release() { root.inert = false; },
   insert(text, position) { editor?.insertText(text, position === undefined ? {} : { position }); },
   async measure(position) {
@@ -269,10 +306,16 @@ window.coflat = {
     return { dispatch_p95_ms: p95(durations), bridge_p95_ms: p95(bridgeTimings), synchronized: editor.getDoc() === editor.getCst()?.text };
   },
   inspect() {
+    const caret = diagnostics && view ? view.coordsAtPos(view.state.selection.main.head) : null;
+    const scroll = view?.scrollDOM;
     return {
       source: editor?.getDoc(), cstText: editor?.getCst()?.text,
       revision: bridge?.revision, session: bridge?.session,
       search: search?.state(),
+      outline: editor?.getOutline().filter((heading) => heading.level <= 2),
+      cursorViewportRatio: caret && scroll
+        ? ((caret.top + caret.bottom) / 2 - scroll.getBoundingClientRect().top - topInset) / (scroll.clientHeight - topInset)
+        : null,
       selection: view ? { from: view.state.selection.main.from, to: view.state.selection.main.to } : null,
       canUndo: view ? undoDepth(view.state) > 0 : false,
       math: document.querySelectorAll(".katex").length,

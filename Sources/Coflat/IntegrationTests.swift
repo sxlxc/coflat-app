@@ -538,8 +538,8 @@ enum IntegrationTests {
         }
         let menu = item.menu
         controller.menuNeedsUpdate(menu)
-        try require(menu.items.map(\.title) == ["Hide Sidebar", "", "Open Folder…"],
-                    "sidebar menu contains visibility and open-folder actions")
+        try require(menu.items.map(\.title) == ["Hide Sidebar", "", "Files", "Table of Contents", "", "Open Folder…"],
+                    "sidebar menu contains visibility, content selection, and open-folder actions")
         try require(menu.items.last?.action == #selector(EditorWindowController.openFolder(_:)) && menu.items.last?.target === controller,
                     "folder menu action opens the native folder picker")
         menu.performActionForItem(at: 0)
@@ -636,6 +636,11 @@ enum IntegrationTests {
                 print("NATIVE CODE TESTS PASSED")
                 exit(0)
             }
+            if ProcessInfo.processInfo.environment["COFLAT_OUTLINE_ONLY"] == "1" {
+                try await checkOutline(app: app, folder: folder)
+                print("OUTLINE TESTS PASSED")
+                exit(0)
+            }
             let file = folder.appendingPathComponent("paper.md")
             let launchOnly = ProcessInfo.processInfo.environment["COFLAT_LAUNCH_ONLY"] == "1"
             let source = launchOnly
@@ -696,6 +701,7 @@ enum IntegrationTests {
             try await checkWorkspaceAdoption(app: app, folder: folder)
             try await checkSessionRestoration(app: app, folder: folder)
             try await checkSearch(app: app, folder: folder)
+            try await checkOutline(app: app, folder: folder)
             let inspected = try await controller.call("return window.coflat.inspect()") as? [String: Any]
             try require(inspected?["source"] as? String == document.mirror.buffer.text, "bundled editor mounts the native document")
             try require(inspected?["cstText"] as? String == document.mirror.buffer.text, "CST text matches native mirror")

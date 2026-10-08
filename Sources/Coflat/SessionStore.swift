@@ -13,6 +13,7 @@ struct WindowSession: Codable {
     let frame: String
     let sidebarVisible: Bool
     let expandedFolders: [String]
+    var sidebarMode: String? = nil
 }
 
 enum SessionStore {
