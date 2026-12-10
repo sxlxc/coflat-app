@@ -1,8 +1,18 @@
 {
   "name": "coflat-app",
   "version": "0.1.0",
+  "description": "Native macOS application for the Coflat Pandoc Markdown editor",
+  "license": "MIT",
   "private": true,
   "type": "module",
+  "homepage": "https://github.com/sxlxc/coflat-app",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sxlxc/coflat-app.git"
+  },
+  "bugs": {
+    "url": "https://github.com/sxlxc/coflat-app/issues"
+  },
   "packageManager": "bun@1.4.2",
   "scripts": {
     "update:coflat": "bash scripts/update-coflat.sh",

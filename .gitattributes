@@ -1,0 +1,6 @@
+# Mark vendored third-party code and lockfiles so GitHub language stats
+# reflect this application's Swift and TypeScript sources.
+vendor/** linguist-vendored
+Packages/** linguist-vendored
+*.lock linguist-generated
+Package.resolved linguist-generated
